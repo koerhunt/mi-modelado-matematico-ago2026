@@ -10,14 +10,20 @@
  *   2. Se ajustan los modelos MA(0) ... MA(Q_MAX) y se elige el orden q con
  *      menor AIC (igual que el cuaderno, Q_MAX = 5).
  *   3. Estimación: el cuaderno usa ARIMA de statsmodels (máxima verosimilitud).
- *      En el ESP32 se usa el método equivalente de Suma Condicional de
- *      Cuadrados (CSS), que es como statsmodels arranca su optimización:
- *        a) Valores iniciales por Hannan-Rissanen: se ajusta un AR(m) largo
- *           por mínimos cuadrados, sus residuales estiman las innovaciones
- *           e(t) y luego se regresa X(t) sobre [1, e(t-1) ... e(t-q)].
- *        b) Refinamiento con Gauss-Newton / Levenberg-Marquardt minimizando
- *              SSE = sum e(t)^2,  e(t) = X(t) - mu - sum theta_i e(t-i)
- *      AIC = -2 logL + 2k,  BIC = -2 logL + k ln(n),  k = q + 2 (mu, thetas, sigma2)
+ *      En el ESP32 se usa Hannan-Rissanen + refinamiento CSS no lineal:
+ *        a) Valores iniciales (Hannan-Rissanen, dos regresiones lineales):
+ *             - Se ajusta un AR(m) largo por mínimos cuadrados; sus residuales
+ *               estiman las innovaciones e(t).
+ *             - Se regresa X(t) sobre [1, e(t-1) ... e(t-q)] -> mu, theta1..thetaq.
+ *        b) Se verifica que el modelo sea invertible (raíces del polinomio MA
+ *           fuera del círculo unitario, con la matriz compañera).
+ *        c) Optimización no lineal: partiendo de (a) se minimiza
+ *              SSE = sum e(t)^2,   e(t) = X(t) - mu - sum theta_i e(t-i)
+ *           con Levenberg-Marquardt (jacobiano analítico de la recursión CSS).
+ *           Equivale a maximizar la verosimilitud gaussiana CONDICIONAL; con
+ *           n = 288 queda muy cerca de la MLE exacta de statsmodels.
+ *      Con el SSE final: AIC = -2 logL + 2k,  BIC = -2 logL + k ln(n),  k = q + 2.
+ *      El álgebra lineal usa Eigen.
  *   4. Predicción (cuaderno, sección 8):
  *        X(t+h) = mu + sum_{i=h..q} theta_i e(t+h-i)     para h <= q
  *        X(t+h) = mu                                     para h >  q
@@ -26,8 +32,8 @@
  *      1 paso (en cada muestra se compara la lectura nueva con la predicción).
  *
  * El primer ajuste se hace al completar un ciclo de 24 h (288 muestras); después
- * el modelo se re-estima cada REAJUSTE_MUESTRAS muestras = 1 h (tarda < 1 s; mientras
- * tanto la pantalla muestra "Estimando...").
+ * el modelo se re-estima cada REAJUSTE_MUESTRAS muestras = 1 h (la duración se imprime
+ * por Serial; mientras tanto la pantalla muestra "Estimando...").
  *
  * PANTALLAS (pulsador en PIN_BOTON contra GND):
  *   Principal -> [Temperatura: modelo, errores, gráfica, tabla AIC]
@@ -37,8 +43,14 @@
  *   - Sin pulsar durante TIMEOUT_PANTALLA_MS: regresa a la principal.
  */
 
+// Eigen (álgebra lineal). Librería "ArduinoEigen" de hideakitai, se instala
+// desde el Gestor de Librerías del IDE de Arduino. Se incluye primero para
+// evitar choques con macros de Arduino.
+#include <ArduinoEigenDense.h>
+using Eigen::MatrixXd;
+using Eigen::VectorXd;
+
 #include <WiFi.h>
-#include <esp_now.h>
 #include "time.h"
 #include <Wire.h>
 #include <Adafruit_GFX.h>
@@ -77,21 +89,7 @@ Adafruit_SHT31 sht31 = Adafruit_SHT31();
 #define SD_CS 5 // Pin CS de la MicroSD (SPI: SCK 18, MISO 19, MOSI 23)
 bool sdOK = false;
 
-// --- 5. CONFIGURACIÓN ESP-NOW ---
-typedef struct {
-  uint32_t contador;      // se incrementa en cada envío
-  uint32_t uptime_ms;     // millis() del emisor
-  float    temperatura;   // sensor
-  float    humedad;       // humedad
-  uint32_t heap_libre;    // ESP.getFreeHeap() del emisor
-  uint8_t  estado;        // 0=ok, 1=advertencia, 2=error
-} __attribute__((packed)) Telemetria;
-
-Telemetria datosTelemetria;
-uint8_t macReceptor[] = {0x70, 0x4B, 0xCA, 0x23, 0xB7, 0xBC};
-esp_now_peer_info_t peerInfo;
-
-// --- 6. PULSADOR ---
+// --- 5. PULSADOR ---
 // Pulsador entre PIN_BOTON y GND (se usa la resistencia pull-up interna).
 // Alternativa sin cableado: usar el botón BOOT de la DevKit (GPIO 0).
 #define PIN_BOTON              32
@@ -99,10 +97,10 @@ esp_now_peer_info_t peerInfo;
 #define PULSACION_LARGA_MS     800
 #define TIMEOUT_PANTALLA_MS    60000UL
 
-// --- 7. PARÁMETROS DEL MODELO ---
+// --- 6. PARÁMETROS DEL MODELO ---
 // INTERVALO_MIN : minutos entre muestras del modelo (el sensor se sigue leyendo
-//                 cada 500 ms para la pantalla, pero al modelo, a la SD y a
-//                 ESP-NOW solo entra una muestra cada INTERVALO_MIN minutos,
+//                 cada 500 ms para la pantalla, pero al modelo y a la SD
+//                 solo entra una muestra cada INTERVALO_MIN minutos,
 //                 alineada al reloj: hh:00, hh:05, hh:10, ...).
 #define INTERVALO_MIN    5
 #define MUESTRAS_DIA     (24 * 60 / INTERVALO_MIN)     // 288 muestras = 24 h
@@ -112,7 +110,7 @@ esp_now_peer_info_t peerInfo;
 //                 empezar a pronosticar el siguiente ciclo.
 // REAJUSTE_MUESTRAS: cada cuántas muestras se re-estima el modelo (12 = 1 h).
 // Q_MAX         : orden máximo evaluado (cuaderno: 5).
-// M_AR_HR       : orden del AR largo de Hannan-Rissanen (valores iniciales).
+// M_AR_HR       : orden del AR largo de Hannan-Rissanen (paso 1).
 // MAX_HUECO_MUESTRAS: huecos <= este número de muestras se rellenan con el
 //                 último valor; si son mayores se reinicia la serie.
 #define N_VALORES          MUESTRAS_DIA
@@ -120,9 +118,18 @@ esp_now_peer_info_t peerInfo;
 #define REAJUSTE_MUESTRAS  12
 #define Q_MAX              5
 #define M_AR_HR            10
-#define MAX_ITER_LM        25
 #define MAX_HUECO_MUESTRAS 3                           // 15 min
 #define PRECARGAR_SD       true
+
+// Optimización no lineal (refinamiento CSS con Levenberg-Marquardt)
+// USAR_REFINAMIENTO_LM : false -> solo Hannan-Rissanen (comportamiento anterior).
+// LM_MAX_ITER          : iteraciones máximas (suele converger en 5-8).
+// LM_TOL_REL           : se detiene si la mejora relativa del SSE es menor.
+// LIMITE_INVERTIBLE    : |raíz inversa| máxima aceptada (< 1 = invertible).
+#define USAR_REFINAMIENTO_LM true
+#define LM_MAX_ITER          25
+#define LM_TOL_REL           1e-9
+#define LIMITE_INVERTIBLE    0.995
 
 // Gráficas: GRAF_HIST muestras de historia (8 h) + GRAF_FUT de pronóstico (~2.7 h) = 128 px
 #define GRAF_HIST  96
@@ -179,199 +186,221 @@ struct Metricas {
 };
 
 // ============================================================
-// ESTIMACIÓN MA(q)
+// ESTIMACIÓN MA(q)  (álgebra lineal con Eigen)
 // ============================================================
+// Convención usada en todas las funciones:
+//   x    : la serie (vector de n valores, x(0) = más antiguo)
+//   beta : parámetros del modelo = (mu, theta1, ..., thetaq)  -> tamaño q + 1
+//   e    : innovaciones / residuales e(t), mismo tamaño que x
 
 // Declaración adelantada: el IDE de Arduino genera los prototipos de las
 // funciones justo antes de la primera función, que está antes de ModeloMA.
 struct ModeloMA;
 
-// Resuelve A x = b (k x k, fila mayor) por eliminación gaussiana con pivoteo
-// parcial. La solución queda en b. Devuelve false si A es singular.
-bool resolverSistema(double* A, double* b, int k) {
-  for (int col = 0; col < k; col++) {
-    int piv = col;
-    for (int r = col + 1; r < k; r++)
-      if (fabs(A[r * k + col]) > fabs(A[piv * k + col])) piv = r;
-    if (fabs(A[piv * k + col]) < 1e-12) return false;
-    if (piv != col) {
-      for (int c = 0; c < k; c++) { double t = A[col * k + c]; A[col * k + c] = A[piv * k + c]; A[piv * k + c] = t; }
-      double t = b[col]; b[col] = b[piv]; b[piv] = t;
-    }
-    for (int r = col + 1; r < k; r++) {
-      double f = A[r * k + col] / A[col * k + col];
-      for (int c = col; c < k; c++) A[r * k + c] -= f * A[col * k + c];
-      b[r] -= f * b[col];
-    }
-  }
-  for (int r = k - 1; r >= 0; r--) {
-    double s = b[r];
-    for (int c = r + 1; c < k; c++) s -= A[r * k + c] * b[c];
-    b[r] = s / A[r * k + r];
-  }
+/*
+ * minimosCuadrados
+ * ----------------
+ * beta que minimiza || X * beta - y ||^2, resuelto con QR (pivoteo de
+ * columnas), que es numéricamente más estable que las ecuaciones normales.
+ * Devuelve false si las columnas de X son linealmente dependientes.
+ */
+bool minimosCuadrados(const MatrixXd& X, const VectorXd& y, VectorXd& beta) {
+  Eigen::ColPivHouseholderQR<MatrixXd> qr(X);
+  if (qr.rank() < X.cols()) return false;
+  beta = qr.solve(y);
   return true;
 }
 
 /*
  * residualesCSS
  * -------------
- * e(t) = x(t) - mu - sum theta_i e(t-i), con e(t) = 0 antes del inicio.
- * Devuelve SSE = sum e(t)^2 (INFINITY si la recursión explota: modelo no
- * invertible). Opcionalmente acumula métricas de ajuste y devuelve las
- * últimas q innovaciones (epsFinal[0] = e(t) más reciente).
+ * Recursión del modelo (Suma Condicional de Cuadrados):
+ *     e(t) = x(t) - mu - sum_{i=1..q} theta_i * e(t-i),   con e(t) = 0 para t < 0
+ * Llena el vector e y devuelve SSE = sum e(t)^2.
+ * Devuelve INFINITY si la recursión explota (modelo no invertible).
  */
-double residualesCSS(const float* x, int n, int q, double mu, const double* th,
-                     Metricas* met = nullptr, float* epsFinal = nullptr) {
-  float e[Q_MAX] = {0};          // e[0] = e(t-1), e[1] = e(t-2), ...
-  float thf[Q_MAX];
-  for (int i = 0; i < q; i++) thf[i] = (float)th[i];
-  const float muf = (float)mu;
-  double sse = 0;
+double residualesCSS(const VectorXd& x, const VectorXd& beta, VectorXd& e) {
+  const int n = x.size();
+  const int q = beta.size() - 1;
+  e = VectorXd::Zero(n);
+
   for (int t = 0; t < n; t++) {
-    float pred = muf;
-    for (int i = 0; i < q; i++) pred += thf[i] * e[i];
-    float et = x[t] - pred;
-    if (!isfinite(et) || fabsf(et) > 1e6f) return INFINITY;
-    sse += (double)et * et;
-    if (met) met->agregar(x[t], pred);
-    for (int i = q - 1; i > 0; i--) e[i] = e[i - 1];
-    if (q > 0) e[0] = et;
+    double prediccion = beta(0);                         // mu
+    for (int i = 1; i <= q && t - i >= 0; i++)
+      prediccion += beta(i) * e(t - i);                  // + theta_i * e(t-i)
+    e(t) = x(t) - prediccion;
+    if (!isfinite(e(t)) || fabs(e(t)) > 1e6) return INFINITY;
   }
-  if (epsFinal) for (int i = 0; i < Q_MAX; i++) epsFinal[i] = (i < q) ? e[i] : 0.0f;
-  return sse;
+  return e.squaredNorm();                                // sum e(t)^2
 }
 
 /*
  * residualesARLargo (Hannan-Rissanen, paso 1)
- * Ajusta X(t) = a0 + a1 X(t-1) + ... + am X(t-m) por mínimos cuadrados y
- * guarda los residuales en ehat (ehat[t] = 0 para t < m).
+ * -------------------------------------------
+ * Ajusta x(t) = a0 + a1 x(t-1) + ... + am x(t-m) por mínimos cuadrados.
+ * Sus residuales son una primera estimación de las innovaciones: ehat(t)
+ * (ehat(t) = 0 para t < m).
+ *
+ *       fila r de X = [1, x(t-1), ..., x(t-m)]   con t = m + r
+ *       y           = x(t)
  */
-bool residualesARLargo(const float* x, int n, int m, float* ehat) {
-  const int k = m + 1;
-  double A[(M_AR_HR + 1) * (M_AR_HR + 1)] = {0}, b[M_AR_HR + 1] = {0};
-  double fila[M_AR_HR + 1];
-  for (int t = m; t < n; t++) {
-    fila[0] = 1.0;
-    for (int j = 1; j <= m; j++) fila[j] = x[t - j];
-    for (int r = 0; r < k; r++) {
-      b[r] += fila[r] * x[t];
-      for (int c = 0; c < k; c++) A[r * k + c] += fila[r] * fila[c];
-    }
+bool residualesARLargo(const VectorXd& x, int m, VectorXd& ehat) {
+  const int n = x.size();
+  const int filas = n - m;
+  if (filas <= m + 1) return false;
+
+  MatrixXd X(filas, m + 1);
+  for (int r = 0; r < filas; r++) {
+    const int t = m + r;
+    X(r, 0) = 1.0;
+    for (int j = 1; j <= m; j++) X(r, j) = x(t - j);
   }
-  if (!resolverSistema(A, b, k)) return false;
-  for (int t = 0; t < n; t++) {
-    if (t < m) { ehat[t] = 0; continue; }
-    double p = b[0];
-    for (int j = 1; j <= m; j++) p += b[j] * x[t - j];
-    ehat[t] = (float)(x[t] - p);
-  }
+  const VectorXd y = x.tail(filas);
+
+  VectorXd a;
+  if (!minimosCuadrados(X, y, a)) return false;
+
+  ehat = VectorXd::Zero(n);
+  ehat.tail(filas) = y - X * a;                          // residuales del AR(m)
   return true;
 }
 
 /*
  * valoresInicialesHR (Hannan-Rissanen, paso 2)
- * Regresa X(t) sobre [1, ehat(t-1) ... ehat(t-q)].
+ * --------------------------------------------
+ * Con las innovaciones estimadas, el MA(q) se vuelve una regresión lineal:
+ *       fila r de X = [1, ehat(t-1), ..., ehat(t-q)]   con t = m + q + r
+ *       y           = x(t)
+ * La solución beta = (mu, theta1..thetaq) son los parámetros del modelo.
  */
-bool valoresInicialesHR(const float* x, const float* ehat, int n, int q, int m,
-                        double& mu, double* th) {
-  const int k = q + 1;
-  double A[(Q_MAX + 1) * (Q_MAX + 1)] = {0}, b[Q_MAX + 1] = {0};
-  double fila[Q_MAX + 1];
-  for (int t = m + q; t < n; t++) {
-    fila[0] = 1.0;
-    for (int j = 1; j <= q; j++) fila[j] = ehat[t - j];
-    for (int r = 0; r < k; r++) {
-      b[r] += fila[r] * x[t];
-      for (int c = 0; c < k; c++) A[r * k + c] += fila[r] * fila[c];
-    }
+bool valoresInicialesHR(const VectorXd& x, const VectorXd& ehat, int q, int m, VectorXd& beta) {
+  const int n = x.size();
+  const int inicio = m + q;
+  const int filas = n - inicio;
+  if (filas <= q + 1) return false;
+
+  MatrixXd X(filas, q + 1);
+  for (int r = 0; r < filas; r++) {
+    const int t = inicio + r;
+    X(r, 0) = 1.0;
+    for (int j = 1; j <= q; j++) X(r, j) = ehat(t - j);
   }
-  if (!resolverSistema(A, b, k)) return false;
-  mu = b[0];
-  for (int i = 0; i < q; i++) th[i] = b[i + 1];
-  return true;
+  return minimosCuadrados(X, x.tail(filas), beta);
 }
 
 /*
- * ajustarCSS
- * ----------
- * Levenberg-Marquardt sobre beta = (mu, theta1..thetaq). Las derivadas de
- * e(t) se obtienen con la misma recursión del modelo:
- *   de(t)/dmu      = -1      - sum theta_i de(t-i)/dmu
- *   de(t)/dtheta_j = -e(t-j) - sum theta_i de(t-i)/dtheta_j
+ * esInvertible
+ * ------------
+ * El MA(q) es invertible si las raíces de 1 + theta1 z + ... + thetaq z^q
+ * están FUERA del círculo unitario. Equivalente: los autovalores de la
+ * matriz compañera de z^q + theta1 z^(q-1) + ... + thetaq (que son las raíces
+ * inversas) tienen módulo < 1.
+ *
+ *          | -theta1 -theta2 ... -thetaq |
+ *     C =  |    1       0    ...    0    |
+ *          |    0       1    ...    0    |
+ *          |   ...                       |
+ *
+ * Se usa LIMITE_INVERTIBLE (< 1) como margen: thetas casi unitarias hacen que
+ * la recursión CSS olvide muy lento el arranque e(t<0) = 0.
  */
-double ajustarCSS(const float* x, int n, int q, double& mu, double* th) {
-  const int k = q + 1;
-  double sse = residualesCSS(x, n, q, mu, th);
-  if (!isfinite(sse)) return sse;
+bool esInvertible(const VectorXd& beta) {
+  const int q = beta.size() - 1;
+  if (q == 0) return true;
+  if (q == 1) return fabs(beta(1)) < LIMITE_INVERTIBLE;
+
+  MatrixXd C = MatrixXd::Zero(q, q);
+  for (int j = 0; j < q; j++) C(0, j) = -beta(j + 1);
+  for (int i = 1; i < q; i++) C(i, i - 1) = 1.0;
+
+  Eigen::EigenSolver<MatrixXd> es(C, false);      // false: solo autovalores
+  if (es.info() != Eigen::Success) return false;
+  return (es.eigenvalues().array().abs() < LIMITE_INVERTIBLE).all();
+}
+
+/*
+ * residualesYJacobianoCSS
+ * -----------------------
+ * Misma recursión que residualesCSS() y, en la misma pasada, el jacobiano
+ * J(t, j) = d e(t) / d beta_j, obtenido derivando la recursión:
+ *
+ *     e(t)   =  x(t) - mu - sum_i theta_i e(t-i)
+ *     J(t,0) = -1      - sum_i theta_i J(t-i, 0)        (d/d mu)
+ *     J(t,j) = -e(t-j) - sum_i theta_i J(t-i, j)        (d/d theta_j)
+ *
+ * (el término -e(t-j) sale de la regla del producto; para t-j < 0 vale 0).
+ * Devuelve SSE = sum e(t)^2, o INFINITY si la recursión explota.
+ */
+double residualesYJacobianoCSS(const VectorXd& x, const VectorXd& beta,
+                               VectorXd& e, MatrixXd& J) {
+  const int n = x.size();
+  const int q = beta.size() - 1;
+  e = VectorXd::Zero(n);
+  J = MatrixXd::Zero(n, q + 1);
+
+  for (int t = 0; t < n; t++) {
+    double prediccion = beta(0);
+    for (int i = 1; i <= q && t - i >= 0; i++) prediccion += beta(i) * e(t - i);
+    e(t) = x(t) - prediccion;
+    if (!isfinite(e(t)) || fabs(e(t)) > 1e6) return INFINITY;
+
+    J(t, 0) = -1.0;
+    for (int j = 1; j <= q; j++) J(t, j) = (t - j >= 0) ? -e(t - j) : 0.0;
+    for (int i = 1; i <= q && t - i >= 0; i++) J.row(t) -= beta(i) * J.row(t - i);
+  }
+  return e.squaredNorm();
+}
+
+/*
+ * refinarCSS_LM  (OPTIMIZACIÓN NO LINEAL)
+ * ---------------------------------------
+ * Parte de beta = valores de Hannan-Rissanen y minimiza SSE(beta) con
+ * Levenberg-Marquardt:
+ *
+ *   1. Con el jacobiano J y los residuales e del beta actual se resuelve
+ *          (J'J + lambda * diag(J'J)) * paso = -J'e
+ *      lambda chico  -> paso de Gauss-Newton (rápido cerca del mínimo)
+ *      lambda grande -> paso corto en dirección del gradiente (seguro)
+ *   2. Si beta + paso reduce el SSE y sigue siendo invertible: se acepta y
+ *      lambda /= 10. Si no: se rechaza y lambda *= 10.
+ *   3. Se repite hasta LM_MAX_ITER o hasta que la mejora relativa < LM_TOL_REL.
+ *
+ * Minimizar el SSE = maximizar la verosimilitud gaussiana condicional.
+ * Devuelve el número de iteraciones usadas (-1 si no se pudo iniciar).
+ * Si no encuentra mejora, beta conserva los valores de Hannan-Rissanen.
+ */
+int refinarCSS_LM(const VectorXd& x, VectorXd& beta) {
+  VectorXd e, eN;
+  MatrixXd J, JN;
+  double sse = residualesYJacobianoCSS(x, beta, e, J);
+  if (!isfinite(sse)) return -1;
+
   double lambda = 1e-3;
+  int k = 0;
+  for (; k < LM_MAX_ITER; k++) {
+    MatrixXd M = J.transpose() * J;                    // (q+1) x (q+1)
+    M.diagonal() *= (1.0 + lambda);
+    VectorXd paso  = M.ldlt().solve(-J.transpose() * e);
+    VectorXd betaN = beta + paso;
 
-  for (int it = 0; it < MAX_ITER_LM; it++) {
-    double JtJ[(Q_MAX + 1) * (Q_MAX + 1)] = {0}, Jte[Q_MAX + 1] = {0};
-    float e[Q_MAX] = {0};                      // e(t-1-i)
-    float d[Q_MAX][Q_MAX + 1] = {{0}};         // d[i][j] = de(t-1-i)/dbeta_j
-    float thf[Q_MAX];
-    for (int i = 0; i < q; i++) thf[i] = (float)th[i];
-
-    for (int t = 0; t < n; t++) {
-      float pred = (float)mu;
-      for (int i = 0; i < q; i++) pred += thf[i] * e[i];
-      float et = x[t] - pred;
-
-      float dt[Q_MAX + 1];
-      for (int j = 0; j < k; j++) {
-        float s = (j == 0) ? -1.0f : -e[j - 1];
-        for (int i = 0; i < q; i++) s -= thf[i] * d[i][j];
-        dt[j] = s;
-      }
-      for (int r = 0; r < k; r++) {
-        Jte[r] += (double)dt[r] * et;
-        for (int c = r; c < k; c++) JtJ[r * k + c] += (double)dt[r] * dt[c];
-      }
-      for (int i = q - 1; i > 0; i--) {
-        e[i] = e[i - 1];
-        for (int j = 0; j < k; j++) d[i][j] = d[i - 1][j];
-      }
-      if (q > 0) {
-        e[0] = et;
-        for (int j = 0; j < k; j++) d[0][j] = dt[j];
-      }
+    double sseN = residualesYJacobianoCSS(x, betaN, eN, JN);
+    if (isfinite(sseN) && sseN < sse && esInvertible(betaN)) {
+      const double mejora = (sse - sseN) / sse;
+      beta = betaN; e = eN; J = JN; sse = sseN;        // paso aceptado
+      lambda = fmax(lambda / 10.0, 1e-12);
+      if (mejora < LM_TOL_REL) { k++; break; }
+    } else {
+      lambda *= 10.0;                                  // paso rechazado
+      if (lambda > 1e10) { k++; break; }               // ya no hay mejora posible
     }
-    for (int r = 0; r < k; r++)
-      for (int c = 0; c < r; c++) JtJ[r * k + c] = JtJ[c * k + r];
-
-    // Busca un paso que reduzca el SSE aumentando el amortiguamiento
-    bool mejoro = false;
-    while (lambda < 1e8) {
-      double M[(Q_MAX + 1) * (Q_MAX + 1)], g[Q_MAX + 1];
-      memcpy(M, JtJ, sizeof(double) * k * k);
-      for (int r = 0; r < k; r++) { M[r * k + r] *= (1.0 + lambda); g[r] = -Jte[r]; }
-      if (resolverSistema(M, g, k)) {
-        double muN = mu + g[0], thN[Q_MAX];
-        for (int i = 0; i < q; i++) thN[i] = th[i] + g[i + 1];
-        double sseN = residualesCSS(x, n, q, muN, thN);
-        if (sseN < sse) {
-          double mejora = (sse - sseN) / sse;
-          mu = muN;
-          memcpy(th, thN, sizeof(double) * q);
-          sse = sseN;
-          lambda = fmax(lambda * 0.1, 1e-9);
-          mejoro = mejora > 1e-9;
-          break;
-        }
-      }
-      lambda *= 10.0;
-    }
-    if (!mejoro) break;
     yield();
   }
-  return sse;
+  return k;
 }
 
 // ============================================================
 // MODELO MA(q) DE UNA VARIABLE (temperatura o humedad)
 // ============================================================
-float trabajoX[N_VALORES];     // copia lineal de la ventana (memoria de trabajo)
-float trabajoE[N_VALORES];     // residuales del AR largo (Hannan-Rissanen)
 
 struct ModeloMA {
   const char* nombre;
@@ -388,6 +417,12 @@ struct ModeloMA {
   int    nAjuste = 0;
   Metricas ajuste;                       // residuales CSS en la ventana
   double aic[Q_MAX + 1], bic[Q_MAX + 1]; // tabla de selección del orden
+  // Diagnóstico del optimizador por orden q:
+  //   sseHR  : SSE con los valores iniciales de Hannan-Rissanen
+  //   sseOpt : SSE después de Levenberg-Marquardt
+  //   iterLM : iteraciones usadas (-1 = no se refinó)
+  double sseHR[Q_MAX + 1], sseOpt[Q_MAX + 1];
+  int    iterLM[Q_MAX + 1];
 
   // Innovaciones recientes: eps[0] = e(t), eps[1] = e(t-1), ...
   float eps[Q_MAX] = {0};
@@ -404,7 +439,10 @@ struct ModeloMA {
 
   ModeloMA(const char* n, const char* l, const char* u, float lo_, float hi_)
     : nombre(n), letra(l), unidad(u), lo(lo_), hi(hi_) {
-    for (int i = 0; i <= Q_MAX; i++) aic[i] = bic[i] = NAN;
+    for (int i = 0; i <= Q_MAX; i++) {
+      aic[i] = bic[i] = sseHR[i] = sseOpt[i] = NAN;
+      iterLM[i] = -1;
+    }
   }
 
   // X(t+h) = mu + sum_{i=h..q} theta_i e(t+h-i)   (h > q -> mu)
@@ -458,40 +496,54 @@ struct ModeloMA {
   void ajustar() {
     const int n = serie.count;
     if (n < N_MIN_AJUSTE) return;
-    for (int i = 0; i < n; i++) trabajoX[i] = serie.get(i);
 
+    // Copia la ventana (buffer circular) a un vector de Eigen
+    VectorXd x(n);
+    for (int i = 0; i < n; i++) x(i) = serie.get(i);
+    const double media = x.mean();
+
+    // Hannan-Rissanen paso 1: innovaciones estimadas con un AR(m) largo
     const int m = (n > 10 * M_AR_HR) ? M_AR_HR : 2;
-    bool hrOk = residualesARLargo(trabajoX, n, m, trabajoE);
+    VectorXd ehat;
+    const bool hrOk = residualesARLargo(x, m, ehat);
 
-    double sumX = 0;
-    for (int i = 0; i < n; i++) sumX += trabajoX[i];
-    const double media = sumX / n;
-
-    int    mejorQ = -1;
-    double mejorMu = 0, mejorTh[Q_MAX] = {0}, mejorSSE = INFINITY;
+    int      mejorQ = -1;
+    VectorXd mejorBeta;
+    double   mejorSSE = INFINITY;
 
     for (int qq = 0; qq <= Q_MAX; qq++) {
-      double muI = media, thI[Q_MAX] = {0};
-      // Valores iniciales de Hannan-Rissanen (si fallan: mu = media, theta = 0)
-      if (qq > 0 && hrOk && !valoresInicialesHR(trabajoX, trabajoE, n, qq, m, muI, thI)) {
-        muI = media;
-        memset(thI, 0, sizeof(thI));
-      }
-      if (!isfinite(residualesCSS(trabajoX, n, qq, muI, thI))) {   // inicio no invertible
-        muI = media;
-        memset(thI, 0, sizeof(thI));
-      }
-      double sse = ajustarCSS(trabajoX, n, qq, muI, thI);
+      aic[qq] = bic[qq] = sseHR[qq] = sseOpt[qq] = NAN;
+      iterLM[qq] = -1;
+
+      // a) Valores iniciales. MA(0) es solo la media (ya es el óptimo);
+      //    para qq > 0 se usa Hannan-Rissanen paso 2.
+      VectorXd beta = VectorXd::Zero(qq + 1);
+      beta(0) = media;
+      if (qq > 0 && !(hrOk && valoresInicialesHR(x, ehat, qq, m, beta)))
+        continue;                                    // no se pudo estimar este orden
+
+      // b) Invertibilidad de los valores iniciales
+      if (!esInvertible(beta)) continue;             // orden descartado
+
+      VectorXd e;
+      sseHR[qq] = residualesCSS(x, beta, e);
+
+      // c) Optimización no lineal: minimiza SSE con Levenberg-Marquardt
+      if (USAR_REFINAMIENTO_LM && qq > 0 && isfinite(sseHR[qq]))
+        iterLM[qq] = refinarCSS_LM(x, beta);
+
+      // SSE final por la recursión CSS (INFINITY si la recursión explota)
+      const double sse = residualesCSS(x, beta, e);
+      sseOpt[qq] = sse;
 
       if (isfinite(sse) && sse > 0) {
-        double s2 = sse / n;
-        double logL = -0.5 * n * (log(2.0 * M_PI * s2) + 1.0);
-        int    kPar = qq + 2;                      // mu, thetas y sigma2
+        const double s2   = sse / n;
+        const double logL = -0.5 * n * (log(2.0 * M_PI * s2) + 1.0);
+        const int    kPar = qq + 2;                    // mu, thetas y sigma2
         aic[qq] = -2.0 * logL + 2.0 * kPar;
         bic[qq] = -2.0 * logL + kPar * log((double)n);
         if (mejorQ < 0 || aic[qq] < aic[mejorQ]) {
-          mejorQ = qq; mejorMu = muI; mejorSSE = sse;
-          memcpy(mejorTh, thI, sizeof(mejorTh));
+          mejorQ = qq; mejorBeta = beta; mejorSSE = sse;
         }
       } else {
         aic[qq] = bic[qq] = NAN;
@@ -500,16 +552,20 @@ struct ModeloMA {
     }
     if (mejorQ < 0) return;
 
-    ok = true;
-    q = mejorQ;
-    mu = mejorMu;
-    memcpy(theta, mejorTh, sizeof(theta));
+    // Guarda el modelo elegido
+    ok      = true;
+    q       = mejorQ;
+    mu      = mejorBeta(0);
+    for (int i = 0; i < Q_MAX; i++) theta[i] = (i < q) ? mejorBeta(i + 1) : 0.0;
     nAjuste = n;
-    sigma2 = mejorSSE / n;
+    sigma2  = mejorSSE / n;
 
-    // Residuales del modelo elegido e innovaciones actuales
+    // Residuales del modelo elegido: métricas de ajuste e innovaciones actuales
+    VectorXd e;
+    residualesCSS(x, mejorBeta, e);
     ajuste.limpiar();
-    residualesCSS(trabajoX, n, q, mu, theta, &ajuste, eps);
+    for (int t = 0; t < n; t++) ajuste.agregar(x(t), x(t) - e(t));   // pred = x - e
+    for (int i = 0; i < Q_MAX; i++) eps[i] = (i < q) ? e(n - 1 - i) : 0.0f;   // eps[0] = e(t)
     predSig = pronostico(1);
   }
 };
@@ -571,8 +627,8 @@ void ajustarModelos() {
   maH.ajustar();
   duracionAjusteMs = millis() - t0;
   muestrasDesdeAjuste = 0;
-  Serial.printf("-> MA re-estimado en %lu ms: T MA(%d), H MA(%d)\n",
-                duracionAjusteMs, maT.q, maH.q);
+  Serial.printf("-> MA re-estimado (HR%s) en %lu ms: T MA(%d), H MA(%d)\n",
+                USAR_REFINAMIENTO_LM ? " + LM" : "", duracionAjusteMs, maT.q, maH.q);
 }
 
 /*
@@ -850,9 +906,12 @@ void imprimirBloque(const ModeloMA& m) {
   Serial.printf("const (mu)       = %.6f\n", m.mu);
   for (int i = 0; i < m.q; i++) Serial.printf("ma.L%d            = %.6f\n", i + 1, m.theta[i]);
   Serial.printf("sigma2           = %.6f\n", m.sigma2);
-  Serial.println("  q          AIC          BIC");
+  Serial.printf("Estimador: %s\n", USAR_REFINAMIENTO_LM ? "Hannan-Rissanen + CSS/Levenberg-Marquardt"
+                                                       : "Hannan-Rissanen");
+  Serial.println("  q          AIC          BIC       SSE_HR      SSE_opt  iter");
   for (int qq = 0; qq <= Q_MAX; qq++)
-    Serial.printf("  %d %12.3f %12.3f%s\n", qq, m.aic[qq], m.bic[qq], qq == m.q ? "  <-" : "");
+    Serial.printf("  %d %12.3f %12.3f %12.5f %12.5f %5d%s\n", qq, m.aic[qq], m.bic[qq],
+                  m.sseHR[qq], m.sseOpt[qq], m.iterLM[qq], qq == m.q ? "  <-" : "");
   Serial.printf("Ajuste   RMSE=%.6f MAE=%.6f R2=%.6f\n", m.ajuste.rmse(), m.ajuste.mae(), m.ajuste.r2());
   Serial.printf("1 paso   pred usada=%.4f  RMSE=%.6f MAE=%.6f MAPE=%.4f%% R2=%.6f n=%lu\n",
                 m.predEval, m.unPaso.rmse(), m.unPaso.mae(), m.unPaso.mape(), m.unPaso.r2(),
@@ -908,8 +967,6 @@ void guardarSD(const RtcDateTime& now, float refT, float refH, float t, float h)
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOTON, INPUT_PULLUP);
-
-  datosTelemetria.contador = 0;
 
   // -- INICIAR PANTALLA E I2C --
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -978,22 +1035,13 @@ void setup() {
     precargarDesdeSD();
     if (necesitaAjuste()) ajustarModelos();
   }
-
-  // -- INICIALIZAR ESP-NOW --
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("Error inicializando ESP-NOW");
-    return;
-  }
-  memcpy(peerInfo.peer_addr, macReceptor, 6);
-  peerInfo.channel = 0;
-  peerInfo.encrypt = false;
-  if (esp_now_add_peer(&peerInfo) != ESP_OK) Serial.println("Failed to add peer");
 }
 
 // ============================================================
 // LOOP
 // ============================================================
 void loop() {
+
   static unsigned long ultimaLecturaMs = 0;
   static RtcDateTime now;
   static float ref_temperatura = NAN, ref_humedad = NAN, temperatura = NAN, humedad = NAN;
@@ -1024,7 +1072,7 @@ void loop() {
     }
 
     // ==========================================
-    // UNA MUESTRA CADA INTERVALO_MIN MINUTOS: MA(q), ESP-NOW y SD
+    // UNA MUESTRA CADA INTERVALO_MIN MINUTOS: MA(q) y SD
     // ==========================================
     if (now.IsValid() && !isnan(temperatura) && !isnan(humedad)) {
       uint32_t muestraAbs = now.TotalSeconds() / (60UL * INTERVALO_MIN);
@@ -1033,17 +1081,7 @@ void loop() {
       //    si el intervalo ya estaba registrado (p. ej. por la precarga).
       if (registrarMuestra(muestraAbs, temperatura, humedad)) {
 
-        // 1. ESP-NOW y SD primero (no esperan a la re-estimación)
-        datosTelemetria.contador++;
-        datosTelemetria.uptime_ms = millis();
-        datosTelemetria.temperatura = temperatura;
-        datosTelemetria.humedad = humedad;
-        datosTelemetria.heap_libre = ESP.getFreeHeap();
-        datosTelemetria.estado = 0;
-        esp_err_t result = esp_now_send(macReceptor, (uint8_t*)&datosTelemetria, sizeof(datosTelemetria));
-        Serial.println(result == ESP_OK ? "-> ESP-NOW: Datos enviados con exito"
-                                        : "-> ESP-NOW: Error en el envío");
-
+        // 1. SD primero (no espera a la re-estimación)
         Serial.printf(">>> TX: %02d/%02d/%04d,%02d:%02d:%02d,%.1f,%.0f\n",
                       now.Day(), now.Month(), now.Year(),
                       now.Hour(), now.Minute(), now.Second(), temperatura, humedad);
