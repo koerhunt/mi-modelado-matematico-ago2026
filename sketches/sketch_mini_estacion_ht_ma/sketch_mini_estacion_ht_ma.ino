@@ -122,6 +122,10 @@ bool sdOK = false;
 #define M_AR_HR            10
 #define MAX_HUECO_MUESTRAS 3                           // 15 min
 #define PRECARGAR_SD       true
+// REINICIAR_EN_HUECO: true  -> un hueco largo (o reloj hacia atrás) borra la serie.
+//                     false -> se conserva la serie precargada de la SD y la
+//                              muestra nueva se agrega a continuación.
+#define REINICIAR_EN_HUECO false
 
 // Optimización no lineal (refinamiento CSS con Levenberg-Marquardt)
 // USAR_REFINAMIENTO_LM : false -> solo Hannan-Rissanen (comportamiento anterior).
@@ -602,9 +606,13 @@ bool registrarMuestra(uint32_t muestraAbs, float t, float h) {
     int64_t salto = (int64_t)muestraAbs - (int64_t)ultimaMuestraAbs;
     if (salto == 0) return false;                       // mismo intervalo
     if (salto < 0 || salto > MAX_HUECO_MUESTRAS) {           // reloj hacia atrás o hueco largo
-      Serial.printf("-> Hueco de %ld min: se reinicia la serie\n", (long)(salto * INTERVALO_MIN));
-      maT.reiniciar();
-      maH.reiniciar();
+      if (REINICIAR_EN_HUECO) {
+        Serial.printf("-> Hueco de %ld min: se reinicia la serie\n", (long)(salto * INTERVALO_MIN));
+        maT.reiniciar();
+        maH.reiniciar();
+      } else {
+        Serial.printf("-> Hueco de %ld min: se conserva la serie\n", (long)(salto * INTERVALO_MIN));
+      }
     } else {
       // Huecos cortos: se repite el último valor (sin evaluar errores)
       for (int64_t i = 1; i < salto; i++) {
