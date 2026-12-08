@@ -42,10 +42,10 @@
  *   - Pulsación larga : regresa directo a la pantalla principal.
  *   - Sin pulsar durante TIMEOUT_PANTALLA_MS: regresa a la principal.
  */
-
 // Eigen (álgebra lineal). Librería "ArduinoEigen" de hideakitai, se instala
 // desde el Gestor de Librerías del IDE de Arduino. Se incluye primero para
 // evitar choques con macros de Arduino.
+#define EIGEN_STACK_ALLOCATION_LIMIT 0
 #include <ArduinoEigenDense.h>
 using Eigen::MatrixXd;
 using Eigen::VectorXd;
@@ -72,6 +72,8 @@ const long  gmtOffset_sec = -21600; // -6 horas
 const int   daylightOffset_sec = 0;
 
 const bool ENABLE_SCREEN = true;
+// #include <Arduino.h>
+// SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 // --- 2. CONFIGURACIÓN PANTALLA OLED ---
 #define SCREEN_WIDTH 128
@@ -127,7 +129,7 @@ bool sdOK = false;
 // LM_TOL_REL           : se detiene si la mejora relativa del SSE es menor.
 // LIMITE_INVERTIBLE    : |raíz inversa| máxima aceptada (< 1 = invertible).
 #define USAR_REFINAMIENTO_LM true
-#define LM_MAX_ITER          25
+#define LM_MAX_ITER          20
 #define LM_TOL_REL           1e-9
 #define LIMITE_INVERTIBLE    0.995
 
@@ -507,6 +509,8 @@ struct ModeloMA {
     VectorXd ehat;
     const bool hrOk = residualesARLargo(x, m, ehat);
 
+    Serial.printf("[DEBUG %s] n=%d, m=%d, hrOk=%d\n", nombre, n, m, hrOk ? 1 : 0);
+
     int      mejorQ = -1;
     VectorXd mejorBeta;
     double   mejorSSE = INFINITY;
@@ -519,11 +523,19 @@ struct ModeloMA {
       //    para qq > 0 se usa Hannan-Rissanen paso 2.
       VectorXd beta = VectorXd::Zero(qq + 1);
       beta(0) = media;
-      if (qq > 0 && !(hrOk && valoresInicialesHR(x, ehat, qq, m, beta)))
-        continue;                                    // no se pudo estimar este orden
+      bool inicioOk = (qq == 0) || (hrOk && valoresInicialesHR(x, ehat, qq, m, beta));
 
-      // b) Invertibilidad de los valores iniciales
-      if (!esInvertible(beta)) continue;             // orden descartado
+
+      // b) Igual que statsmodels: si los valores iniciales no se pudieron
+      //    calcular o no son invertibles, se arranca con thetas = 0 (que siempre
+      //    es invertible) y el optimizador se encarga del resto.
+      if (!inicioOk || !esInvertible(beta)) {
+        Serial.printf("  q=%d: inicio HR no invertible -> thetas = 0. HR:", qq);
+        for (int j = 1; j <= qq && inicioOk; j++) Serial.printf(" %.3f", beta(j));
+        Serial.println();
+        beta.setZero();
+        beta(0) = media;
+      }
 
       VectorXd e;
       sseHR[qq] = residualesCSS(x, beta, e);
@@ -546,6 +558,7 @@ struct ModeloMA {
           mejorQ = qq; mejorBeta = beta; mejorSSE = sse;
         }
       } else {
+        Serial.printf("  q=%d: descartado (SSE invalido: %.4f)\n", qq, sse);
         aic[qq] = bic[qq] = NAN;
       }
       yield();
@@ -1086,7 +1099,7 @@ void loop() {
                       now.Day(), now.Month(), now.Year(),
                       now.Hour(), now.Minute(), now.Second(), temperatura, humedad);
 
-        guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
+        // guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
 
         // 2. Re-estimación periódica del modelo
         if (necesitaAjuste()) ajustarModelos();
@@ -1102,3 +1115,5 @@ void loop() {
 
   delay(10);
 }
+
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
