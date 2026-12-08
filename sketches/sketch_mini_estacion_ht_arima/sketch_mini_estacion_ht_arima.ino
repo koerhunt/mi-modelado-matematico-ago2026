@@ -57,6 +57,7 @@
 // Eigen (álgebra lineal). Librería "ArduinoEigen" de hideakitai, se instala
 // desde el Gestor de Librerías del IDE de Arduino. Se incluye primero para
 // evitar choques con macros de Arduino.
+#define EIGEN_STACK_ALLOCATION_LIMIT 0
 #include <ArduinoEigenDense.h>
 using Eigen::MatrixXd;
 using Eigen::VectorXd;
@@ -123,7 +124,7 @@ bool sdOK = false;
 // ORDEN_FIJO    : true -> solo ARIMA(P_FIJO, D_ORD, Q_FIJO) (ORDEN_MANUAL del cuaderno).
 // M_AR_HR       : orden del AR largo de Hannan-Rissanen (paso 1).
 // MAX_HUECO_MUESTRAS: huecos <= este número de muestras se rellenan con el
-//                 último valor; si son mayores se reinicia la serie.
+//                 último valor; si son mayores se aplica REINICIAR_EN_HUECO.
 #define N_VALORES          MUESTRAS_DIA
 #define N_MIN_AJUSTE       MUESTRAS_DIA                // 288 muestras = 24 h
 #define REAJUSTE_MUESTRAS  12
@@ -136,6 +137,10 @@ bool sdOK = false;
 #define M_AR_HR            10
 #define MAX_HUECO_MUESTRAS 3                           // 15 min
 #define PRECARGAR_SD       true
+// REINICIAR_EN_HUECO: true  -> un hueco largo (o reloj hacia atrás) borra la serie.
+//                     false -> se conserva la serie precargada de la SD y la
+//                              muestra nueva se agrega a continuación.
+#define REINICIAR_EN_HUECO false
 
 #if D_ORD < 0 || D_ORD > 2
 #error "D_ORD debe ser 0, 1 o 2"
@@ -608,12 +613,20 @@ struct ModeloARIMA {
           if (ORDEN_FIJO && (pp != P_FIJO || qq != Q_FIJO)) continue;
           const int k = (conC ? 1 : 0) + pp + qq;
 
-          // a) Valores iniciales (Hannan-Rissanen). Si no se pueden calcular o
-          //    no son estacionarios/invertibles: phi = theta = 0, c = media de W.
+          // a) Valores iniciales (Hannan-Rissanen).
           VectorXd beta;
           bool inicialHR = (qq == 0 || hrOk) &&
                            valoresInicialesHR(w, ehat, m, pp, qq, conC, t0, beta);
+
+          // b) Igual que statsmodels: si los valores iniciales no se pudieron
+          //    calcular o no son estacionarios/invertibles, se arranca con
+          //    phi = theta = 0 (siempre válido), c = media de W, y el
+          //    optimizador se encarga del resto.
           if (!inicialHR || !esValido(beta, pp, qq, conC)) {
+            Serial.printf("  ARIMA(%d,%d,%d)%s: inicio HR no valido -> phi = theta = 0. HR:",
+                          pp, D_ORD, qq, conC ? "+c" : "");
+            for (int j = (conC ? 1 : 0); j < k && inicialHR; j++) Serial.printf(" %.3f", beta(j));
+            Serial.println();
             inicialHR = false;
             beta = VectorXd::Zero(k);
             if (conC) beta(0) = media;
@@ -639,6 +652,9 @@ struct ModeloARIMA {
               mejorC = oc; mejorP = pp; mejorQ = qq; mejorBeta = beta; mejorSSE = sse;
             }
             if (pBIC < 0 || bic[oc][pp][qq] < bic[cBIC][pBIC][qBIC]) { cBIC = oc; pBIC = pp; qBIC = qq; }
+          } else {
+            Serial.printf("  ARIMA(%d,%d,%d)%s: descartado (SSE invalido: %.4f)\n",
+                          pp, D_ORD, qq, conC ? "+c" : "", sse);
           }
           yield();
         }
@@ -694,9 +710,13 @@ bool registrarMuestra(uint32_t muestraAbs, float t, float h) {
     int64_t salto = (int64_t)muestraAbs - (int64_t)ultimaMuestraAbs;
     if (salto == 0) return false;                       // mismo intervalo
     if (salto < 0 || salto > MAX_HUECO_MUESTRAS) {      // reloj hacia atrás o hueco largo
-      Serial.printf("-> Hueco de %ld min: se reinicia la serie\n", (long)(salto * INTERVALO_MIN));
-      arT.reiniciar();
-      arH.reiniciar();
+      if (REINICIAR_EN_HUECO) {
+        Serial.printf("-> Hueco de %ld min: se reinicia la serie\n", (long)(salto * INTERVALO_MIN));
+        arT.reiniciar();
+        arH.reiniciar();
+      } else {
+        Serial.printf("-> Hueco de %ld min: se conserva la serie\n", (long)(salto * INTERVALO_MIN));
+      }
     } else {
       // Huecos cortos: se repite el último valor (sin evaluar errores)
       for (int64_t i = 1; i < salto; i++) {
@@ -1256,7 +1276,7 @@ void loop() {
                       now.Day(), now.Month(), now.Year(),
                       now.Hour(), now.Minute(), now.Second(), temperatura, humedad);
 
-        guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
+        // guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
 
         // 2. Re-estimación periódica del modelo
         if (necesitaAjuste()) ajustarModelos();
@@ -1272,3 +1292,5 @@ void loop() {
 
   delay(10);
 }
+
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
