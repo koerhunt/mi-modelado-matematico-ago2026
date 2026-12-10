@@ -41,6 +41,11 @@
  *   - Pulsación corta : siguiente pantalla (después de la última regresa a la principal).
  *   - Pulsación larga : regresa directo a la pantalla principal.
  *   - Sin pulsar durante TIMEOUT_PANTALLA_MS: regresa a la principal.
+ *
+ * CAPTURA DE PANTALLA (pulsador en PIN_CAPTURA contra GND):
+ *   Guarda lo que muestra la OLED en ese momento como /cap_AAAAMMDD_HHMMSS.bmp
+ *   en la SD (y en formato PBM por Serial si CAPTURA_SERIAL = true).
+ *   La pantalla se invierte un instante para confirmar (3 veces si falló la SD).
  */
 // Eigen (álgebra lineal). Librería "ArduinoEigen" de hideakitai, se instala
 // desde el Gestor de Librerías del IDE de Arduino. Se incluye primero para
@@ -99,6 +104,20 @@ bool sdOK = false;
 #define PULSACION_LARGA_MS     800
 #define TIMEOUT_PANTALLA_MS    60000UL
 
+// --- 5b. CAPTURA DE PANTALLA ---
+// Segundo pulsador entre PIN_CAPTURA y GND (pull-up interna).
+// La imagen sale del búfer de la librería (lo que se envió a la OLED), así que
+// queda completa, sin los cortes que causa el refresco al tomar una foto.
+//   ESCALA_CAPTURA : cada píxel de la OLED se guarda como un cuadro de N x N
+//                    (1 -> 128x64, 4 -> 512x256 ~16 KB, máximo 8).
+//   CAPTURA_SERIAL : además, envía la imagen por Serial en formato PBM (texto).
+#define PIN_CAPTURA            33
+#define ESCALA_CAPTURA         4
+#define CAPTURA_SERIAL         true
+// Colores del .bmp en hexadecimal 0xRRGGBB (como en HTML)
+#define COLOR_CAPTURA_FONDO    0x000000      // negro
+#define COLOR_CAPTURA_PIXEL    0xFFFFFF      // blanco (original); 0x33B5FF = azul
+
 // --- 6. PARÁMETROS DEL MODELO ---
 // INTERVALO_MIN : minutos entre muestras del modelo (el sensor se sigue leyendo
 //                 cada 500 ms para la pantalla, pero al modelo y a la SD
@@ -137,9 +156,36 @@ bool sdOK = false;
 #define LM_TOL_REL           1e-9
 #define LIMITE_INVERTIBLE    0.995
 
-// Gráficas: GRAF_HIST muestras de historia (8 h) + GRAF_FUT de pronóstico (~2.7 h) = 128 px
-#define GRAF_HIST  96
-#define GRAF_FUT   (SCREEN_WIDTH - GRAF_HIST)
+// Gráficas (128 px de ancho = historia + pronóstico):
+//   GRAF_FUT_MIN   : horizonte del pronóstico en minutos (60 = 12 pasos de 5 min).
+//                    Ojo: el MA(q) regresa a mu después de q pasos (q <= Q_MAX = 5),
+//                    así que después de q*5 min el pronóstico es una línea plana en mu.
+//   GRAF_PX_PASO   : píxeles por paso del pronóstico (se "estira" para que se lea).
+//   GRAF_HIST      : columnas (px) de historia = 128 - GRAF_FUT (80 con 60 min a 4 px).
+//   GRAF_AGRUPAR   : mediciones que se compactan (promedian) en cada columna de
+//                    la historia. Tiempo visible = GRAF_HIST * GRAF_AGRUPAR * INTERVALO_MIN:
+//                      con GRAF_HIST = 80:  1 -> 6 h 40 min   2 -> 13 h 20 min   3 -> 20 h
+//   GRAF_Z         : z del intervalo de predicción (0 = sin banda; 1.96 = 95 %).
+#define GRAF_FUT_MIN    60
+#define GRAF_FUT_PASOS  (GRAF_FUT_MIN / INTERVALO_MIN)           // 12 pasos
+#define GRAF_PX_PASO    4
+#define GRAF_FUT        (GRAF_FUT_PASOS * GRAF_PX_PASO)          // 48 px
+#define GRAF_HIST       (SCREEN_WIDTH - GRAF_FUT)                // 80 px
+#define GRAF_AGRUPAR    2
+#define GRAF_HIST_MUESTRAS (GRAF_HIST * GRAF_AGRUPAR)             // búfer de la gráfica
+#define GRAF_Z          0.0f
+// Escala vertical AUTOMÁTICA: se ajusta a lo visible (lecturas, predicciones
+// a 1 paso y pronóstico) y deja un margen arriba y abajo.
+//   GRAF_MARGEN    : margen en cada lado, como fracción del rango (0.15 = 15 %).
+//   GRAF_RANGO_MIN : rango mínimo de la escala (C o %), para que la variación
+//                    pequeña no se exagere cuando los datos casi no cambian.
+#define GRAF_MARGEN     0.15f
+#define GRAF_RANGO_MIN  1.0f
+// Escala fija opcional (NAN = automática). Ej.: GRAF_T_MIN 0.0f, GRAF_T_MAX 50.0f
+#define GRAF_T_MIN      NAN
+#define GRAF_T_MAX      NAN
+#define GRAF_H_MIN      NAN
+#define GRAF_H_MAX      NAN
 
 // ============================================================
 // BUFFER CIRCULAR: últimos N valores
@@ -413,6 +459,7 @@ struct ModeloMA {
   const char* letra;     // "T" / "H"
   const char* unidad;
   float lo, hi;          // límites físicos del pronóstico
+  float escMin, escMax;  // escala fija de la gráfica (NAN = automática)
 
   Serie serie;
 
@@ -439,12 +486,13 @@ struct ModeloMA {
   Metricas unPaso;
 
   // Historia corta para la gráfica
-  float histReal[GRAF_HIST];
-  float histPred[GRAF_HIST];
+  float histReal[GRAF_HIST_MUESTRAS];
+  float histPred[GRAF_HIST_MUESTRAS];
   int   histHead = 0, histCount = 0;
 
-  ModeloMA(const char* n, const char* l, const char* u, float lo_, float hi_)
-    : nombre(n), letra(l), unidad(u), lo(lo_), hi(hi_) {
+  ModeloMA(const char* n, const char* l, const char* u, float lo_, float hi_,
+           float escMin_ = NAN, float escMax_ = NAN)
+    : nombre(n), letra(l), unidad(u), lo(lo_), hi(hi_), escMin(escMin_), escMax(escMax_) {
     for (int i = 0; i <= Q_MAX; i++) {
       aic[i] = bic[i] = sseHR[i] = sseOpt[i] = NAN;
       iterLM[i] = -1;
@@ -464,8 +512,17 @@ struct ModeloMA {
     return p;
   }
 
-  float histRealAt(int i) const { return histReal[(histHead - histCount + i + 2 * GRAF_HIST) % GRAF_HIST]; }
-  float histPredAt(int i) const { return histPred[(histHead - histCount + i + 2 * GRAF_HIST) % GRAF_HIST]; }
+  // Error estándar del pronóstico a h pasos (pesos psi del MA: 1, theta1, ...):
+  //   Var[e(t+h|t)] = sigma2 * (1 + theta1^2 + ... + theta_{h-1}^2),  theta_j = 0 si j > q
+  float errorPronostico(int h) const {
+    if (!ok || isnan(sigma2)) return NAN;
+    double v = 1.0;
+    for (int j = 1; j < h && j <= q; j++) v += theta[j - 1] * theta[j - 1];
+    return (float)sqrt(sigma2 * v);
+  }
+
+  float histRealAt(int i) const { return histReal[(histHead - histCount + i + 2 * GRAF_HIST_MUESTRAS) % GRAF_HIST_MUESTRAS]; }
+  float histPredAt(int i) const { return histPred[(histHead - histCount + i + 2 * GRAF_HIST_MUESTRAS) % GRAF_HIST_MUESTRAS]; }
 
   void actualizar(float x, bool evaluar) {
     predEval = evaluar ? predSig : NAN;
@@ -473,8 +530,8 @@ struct ModeloMA {
 
     histReal[histHead] = x;
     histPred[histHead] = predEval;
-    histHead = (histHead + 1) % GRAF_HIST;
-    if (histCount < GRAF_HIST) histCount++;
+    histHead = (histHead + 1) % GRAF_HIST_MUESTRAS;
+    if (histCount < GRAF_HIST_MUESTRAS) histCount++;
 
     // Nueva innovación e(t) = x(t) - X_hat(t|t-1)
     if (ok) {
@@ -587,8 +644,8 @@ struct ModeloMA {
   }
 };
 
-ModeloMA maT("Temperatura", "T", "C", -INFINITY, INFINITY);
-ModeloMA maH("Humedad", "H", "%", 0.0f, 100.0f);
+ModeloMA maT("Temperatura", "T", "C", -INFINITY, INFINITY, GRAF_T_MIN, GRAF_T_MAX);
+ModeloMA maH("Humedad", "H", "%", 0.0f, 100.0f, GRAF_H_MIN, GRAF_H_MAX);
 
 uint32_t ultimaMuestraAbs = 0;   // nº de intervalo (desde 2000-01-01) de la última muestra
 bool     hayMuestra = false;
@@ -800,49 +857,168 @@ void dibujarErrores(const ModeloMA& m) {
   display.print("Ajuste=ventana N");
 }
 
+/*
+ * dibujarGrafica
+ * --------------
+ *   Renglón 0  : "T MA(2) 23.4>23.6C"  = variable, orden, lectura actual > pronóstico +5 min
+ *   Área       : lecturas (línea continua; cada columna = promedio de GRAF_AGRUPAR
+ *                mediciones), predicción a 1 paso que se hizo para cada lectura
+ *                (puntos, también promediada), pronóstico futuro (línea con una cruz en
+ *                cada paso) y banda de predicción del 95 % (rayitas horizontales
+ *                arriba y abajo de cada paso)
+ *   Arriba     : un triángulo invertido sobre cada punto predicho por el modelo
+ *                (h <= q) y un punto sobre los que ya son la media (h > q)
+ *   Bajo el eje: marcas de tiempo hacia atrás (cada 1, 2, 3, 6... h según GRAF_AGRUPAR)
+ *                y un triángulo donde empieza el pronóstico
+ *   Pie        : mínimo..máximo de lo que se ve (la escala agrega GRAF_MARGEN arriba
+ *                y abajo), separación de las marcas ("|=3h")
+ *                y horizonte del pronóstico
+ */
 void dibujarGrafica(const ModeloMA& m) {
-  const int Y0 = 10, Y1 = SCREEN_HEIGHT - 1;
+  const int Y0 = 10, Y1 = 52;                 // área de la gráfica
+  const int XA = GRAF_HIST - 1;               // x de "ahora" (última lectura)
   const int nh = m.histCount;
+  const int MUESTRAS_HORA = 60 / INTERVALO_MIN;
 
-  float fut[GRAF_FUT + 1];
-  for (int h = 1; h <= GRAF_FUT; h++) fut[h] = m.pronostico(h);
+  // Pronóstico h = 1..GRAF_FUT_PASOS y su error estándar
+  float fut[GRAF_FUT_PASOS + 1], se[GRAF_FUT_PASOS + 1];
+  for (int h = 1; h <= GRAF_FUT_PASOS; h++) {
+    fut[h] = m.pronostico(h);
+    se[h]  = m.errorPronostico(h);
+  }
 
-  // Escala vertical automática
+  // Historia compactada: cada columna = promedio de GRAF_AGRUPAR mediciones.
+  // La columna XA tiene las más recientes; hacia la izquierda, las más antiguas.
+  float colReal[GRAF_HIST], colPred[GRAF_HIST];
+  int nCol = 0;
+  for (int k = 0; k < GRAF_HIST; k++) {
+    const int fin = nh - 1 - k * GRAF_AGRUPAR;          // medición más reciente de la columna
+    if (fin < 0) break;
+    double sr = 0, sp = 0;
+    int cr = 0, cp = 0;
+    for (int j = 0; j < GRAF_AGRUPAR && fin - j >= 0; j++) {
+      const float r = m.histRealAt(fin - j), p = m.histPredAt(fin - j);
+      if (!isnan(r)) { sr += r; cr++; }
+      if (!isnan(p)) { sp += p; cp++; }
+    }
+    colReal[XA - k] = cr ? (float)(sr / cr) : NAN;
+    colPred[XA - k] = cp ? (float)(sp / cp) : NAN;
+    nCol++;
+  }
+  const int x0 = GRAF_HIST - nCol;                      // primera columna con datos
+
+  // Escala vertical: lecturas, predicciones a 1 paso y pronóstico.
+  // La banda NO entra en la escala (se recorta) para no aplastar las lecturas.
   float mn = INFINITY, mx = -INFINITY;
   auto incluir = [&](float y) { if (!isnan(y)) { if (y < mn) mn = y; if (y > mx) mx = y; } };
-  for (int i = 0; i < nh; i++) { incluir(m.histRealAt(i)); incluir(m.histPredAt(i)); }
-  for (int h = 1; h <= GRAF_FUT; h++) incluir(fut[h]);
+  for (int x = x0; x <= XA; x++) { incluir(colReal[x]); incluir(colPred[x]); }
+  for (int h = 1; h <= GRAF_FUT_PASOS; h++) incluir(fut[h]);
 
   display.setTextSize(1);
   display.setCursor(0, 0);
   if (isinf(mn)) { display.printf("MA %s sin datos", m.letra); return; }
-  display.printf("MA%d %s %.1f-%.1f%s", m.q, m.letra, mn, mx, m.unidad);
-  if (mx - mn < 0.5f) { float c = 0.5f * (mx + mn); mn = c - 0.25f; mx = c + 0.25f; }
 
-  auto mapY = [&](float y) -> int { return Y1 - (int)lroundf((y - mn) / (mx - mn) * (Y1 - Y0)); };
+  // Escala fija (si está definida para esta variable)
+  const bool escalaFija = !isnan(m.escMin) && !isnan(m.escMax) && m.escMax > m.escMin;
+  if (escalaFija) { mn = m.escMin; mx = m.escMax; }
 
-  // Línea vertical punteada = "ahora"
-  for (int y = Y0; y <= Y1; y += 3) display.drawPixel(GRAF_HIST - 1, y, SSD1306_WHITE);
+  // Encabezado: lectura actual > pronóstico a +INTERVALO_MIN
+  const float real = (nh > 0) ? m.histRealAt(nh - 1) : NAN;
+  char sr[12], sp[12];
+  fmt(sr, sizeof(sr), real, 1);
+  fmt(sp, sizeof(sp), fut[1], 1);
+  if (m.ok) display.printf("%s MA(%d) %s>%s%s", m.letra, m.q, sr, sp, m.unidad);
+  else      display.printf("%s %s%s (sin modelo)", m.letra, sr, m.unidad);
 
-  // Media del proceso (línea punteada horizontal a la derecha)
-  if (m.ok)
-    for (int x = GRAF_HIST; x < SCREEN_WIDTH; x += 4) display.drawPixel(x, mapY((float)m.mu), SSD1306_WHITE);
+  // Separación de las marcas de tiempo: la primera de 1, 2, 3, 6, 12, 24 h
+  // que deje al menos 10 px entre marcas.
+  const float pxHora = (float)MUESTRAS_HORA / GRAF_AGRUPAR;
+  const int opcionesHoras[] = {1, 2, 3, 6, 12, 24};
+  int horasMarca = 24;
+  for (int o : opcionesHoras) if (o * pxHora >= 10.0f) { horasMarca = o; break; }
 
-  // Historia: real (línea) y predicción a 1 paso (puntos)
-  int x0 = GRAF_HIST - nh;
-  for (int i = 0; i < nh; i++) {
-    if (i > 0)
-      display.drawLine(x0 + i - 1, mapY(m.histRealAt(i - 1)), x0 + i, mapY(m.histRealAt(i)), SSD1306_WHITE);
-    float p = m.histPredAt(i);
-    if (!isnan(p) && (i % 2 == 0)) display.drawPixel(x0 + i, mapY(p), SSD1306_WHITE);
+  // Pie: rango de la escala (izquierda), separación de marcas y horizonte (derecha)
+  char hz[8], hm[8];
+  snprintf(hz, sizeof(hz), "+%dm", GRAF_FUT_PASOS * INTERVALO_MIN);
+  display.setCursor(0, 57);
+  display.printf("%.1f..%.1f%s", mn, mx, m.unidad);
+  display.setCursor(SCREEN_WIDTH - 6 * (int)strlen(hz), 57);
+  display.print(hz);
+  snprintf(hm, sizeof(hm), "|=%dh", horasMarca);
+  display.setCursor(SCREEN_WIDTH - 6 * ((int)strlen(hz) + 1 + (int)strlen(hm)), 57);
+  display.print(hm);
+
+  // Escala automática: rango mínimo y margen arriba/abajo de los datos
+  if (!escalaFija) {
+    if (mx - mn < GRAF_RANGO_MIN) {
+      const float c = 0.5f * (mx + mn);
+      mn = c - 0.5f * GRAF_RANGO_MIN;
+      mx = c + 0.5f * GRAF_RANGO_MIN;
+    }
+    const float margen = GRAF_MARGEN * (mx - mn);
+    mn -= margen;
+    mx += margen;
   }
 
-  // Pronóstico futuro: llega a mu después de q pasos
-  float prev = (nh > 0) ? m.histRealAt(nh - 1) : NAN;
-  for (int h = 1; h <= GRAF_FUT; h++) {
-    if (!isnan(prev) && !isnan(fut[h]))
-      display.drawLine(GRAF_HIST - 2 + h, mapY(prev), GRAF_HIST - 1 + h, mapY(fut[h]), SSD1306_WHITE);
-    prev = fut[h];
+  // mapYLibre: sin límite (para la banda, que se recorta); mapY: dentro del área
+  auto mapYLibre = [&](float y) -> int {
+    float p = Y1 - (y - mn) / (mx - mn) * (Y1 - Y0);
+    if (p < -100) p = -100;
+    if (p > 200)  p = 200;
+    return (int)lroundf(p);
+  };
+  auto mapY = [&](float y) -> int {
+    int p = mapYLibre(y);
+    return (p < Y0) ? Y0 : (p > Y1 ? Y1 : p);
+  };
+
+  // Regla de tiempo bajo el eje: una marca cada horasMarca h hacia atrás
+  for (int k = 1; ; k++) {
+    const int x = XA - (int)lroundf(k * horasMarca * pxHora);
+    if (x < 0) break;
+    display.drawFastVLine(x, Y1 + 1, 2, SSD1306_WHITE);
+  }
+
+  // Marcador "ahora" = inicio del pronóstico (triángulo bajo el eje)
+  display.fillTriangle(XA, Y1 + 1, XA - 2, Y1 + 3, XA + 2, Y1 + 3, SSD1306_WHITE);
+
+  // Historia: lecturas (línea) y predicción a 1 paso (puntos, una columna de cada dos)
+  for (int x = x0; x <= XA; x++) {
+    if (x > x0 && !isnan(colReal[x - 1]) && !isnan(colReal[x]))
+      display.drawLine(x - 1, mapY(colReal[x - 1]), x, mapY(colReal[x]), SSD1306_WHITE);
+    if (!isnan(colPred[x]) && ((XA - x) % 2 == 0)) display.drawPixel(x, mapY(colPred[x]), SSD1306_WHITE);
+  }
+
+  if (!m.ok || isnan(real)) return;
+
+  // Banda de predicción: una rayita horizontal (3 px) arriba y abajo de cada
+  // paso, sin líneas diagonales. Si cae fuera del área no se dibuja.
+  if (GRAF_Z > 0) {
+    for (int h = 1; h <= GRAF_FUT_PASOS; h++) {
+      if (isnan(fut[h]) || isnan(se[h])) break;
+      const int x = XA + h * GRAF_PX_PASO;
+      const int ySup = mapYLibre(fut[h] + GRAF_Z * se[h]);
+      const int yInf = mapYLibre(fut[h] - GRAF_Z * se[h]);
+      if (ySup >= Y0 && ySup <= Y1) display.drawFastHLine(x - 1, ySup, 3, SSD1306_WHITE);
+      if (yInf >= Y0 && yInf <= Y1) display.drawFastHLine(x - 1, yInf, 3, SSD1306_WHITE);
+    }
+  }
+
+  // Pronóstico: línea continua desde la última lectura + cruz en cada paso.
+  // (En la zona futura no hay lecturas, así que no se confunde con ellas.)
+  int xp = XA, yp = mapY(real);
+  for (int h = 1; h <= GRAF_FUT_PASOS; h++) {
+    if (isnan(fut[h])) break;
+    const int x = XA + h * GRAF_PX_PASO, y = mapY(fut[h]);
+    display.drawLine(xp, yp, x, y, SSD1306_WHITE);
+    display.drawFastHLine(x - 1, y, 3, SSD1306_WHITE);
+    display.drawFastVLine(x, y - 1, 3, SSD1306_WHITE);
+    // Marca arriba del área sobre cada punto predicho:
+    //   triángulo invertido = paso que sale del modelo (h <= q, usa los theta)
+    //   punto               = paso que ya es solo la media mu (h > q)
+    if (h <= m.q) display.fillTriangle(x - 1, Y0 - 2, x + 1, Y0 - 2, x, Y0 - 1, SSD1306_WHITE);
+    else          display.drawPixel(x, Y0 - 2, SSD1306_WHITE);
+    xp = x; yp = y;
   }
 }
 
@@ -983,11 +1159,152 @@ void guardarSD(const RtcDateTime& now, float refT, float refH, float t, float h)
 }
 
 // ============================================================
+// CAPTURA DE PANTALLA (BMP en la SD y PBM por Serial)
+// ============================================================
+// Búfer de Adafruit_SSD1306: 1 bit por píxel, en "páginas" de 8 renglones:
+//   byte = buffer[x + (y / 8) * SCREEN_WIDTH],  bit = y % 8   (1 = encendido)
+bool pixelPantalla(const uint8_t* buf, int x, int y) {
+  return buf[x + (y / 8) * SCREEN_WIDTH] & (1 << (y & 7));
+}
+
+// Tamaño exacto del .bmp: 62 bytes de cabecera + filas alineadas a 4 bytes
+#define TAM_CAPTURA_BMP  (62u + (((SCREEN_WIDTH * ESCALA_CAPTURA + 31) / 32) * 4u) * (SCREEN_HEIGHT * ESCALA_CAPTURA))
+
+// BMP de 1 bit por píxel con paleta de 2 colores (COLOR_CAPTURA_FONDO / _PIXEL),
+// escalado x ESCALA_CAPTURA
+bool guardarCapturaBMP(const uint8_t* buf, const char* ruta) {
+  const int S = ESCALA_CAPTURA;
+  const int W = SCREEN_WIDTH * S, H = SCREEN_HEIGHT * S;
+  uint8_t fila[((SCREEN_WIDTH * ESCALA_CAPTURA + 31) / 32) * 4];   // filas alineadas a 4 bytes
+  const uint32_t tamDatos = (uint32_t)sizeof(fila) * H;
+  const uint32_t inicio   = 14 + 40 + 8;                            // cabeceras + paleta
+
+  uint8_t cab[62] = {0};
+  auto le16 = [&](int i, uint16_t v) { cab[i] = v & 0xFF; cab[i + 1] = v >> 8; };
+  auto le32 = [&](int i, uint32_t v) { for (int k = 0; k < 4; k++) cab[i + k] = (v >> (8 * k)) & 0xFF; };
+  cab[0] = 'B'; cab[1] = 'M';
+  le32(2, inicio + tamDatos);        // tamaño del archivo
+  le32(10, inicio);                  // dónde empiezan los píxeles
+  le32(14, 40);                      // cabecera DIB (BITMAPINFOHEADER)
+  le32(18, W);
+  le32(22, H);                       // alto positivo: filas de abajo hacia arriba
+  le16(26, 1);                       // planos
+  le16(28, 1);                       // bits por píxel
+  le32(34, tamDatos);
+  le32(38, 2835); le32(42, 2835);    // 72 ppp
+  le32(46, 2);                       // colores en la paleta
+  // Paleta (B, G, R, 0): índice 0 = fondo (apagado), índice 1 = píxel (encendido)
+  auto color = [&](int i, uint32_t rgb) {
+    cab[i] = rgb & 0xFF; cab[i + 1] = (rgb >> 8) & 0xFF; cab[i + 2] = (rgb >> 16) & 0xFF;
+  };
+  color(54, COLOR_CAPTURA_FONDO);
+  color(58, COLOR_CAPTURA_PIXEL);
+
+  File f = SD.open(ruta, FILE_WRITE);
+  if (!f) { Serial.println("-> Captura: no se pudo crear el archivo"); return false; }
+  size_t escritos = f.write(cab, sizeof(cab));
+  for (int r = H - 1; r >= 0; r--) {                     // el BMP empieza por la fila de abajo
+    memset(fila, 0, sizeof(fila));
+    const int y = r / S;
+    for (int xo = 0; xo < W; xo++)
+      if (pixelPantalla(buf, xo / S, y)) fila[xo >> 3] |= 0x80 >> (xo & 7);
+    escritos += f.write(fila, sizeof(fila));
+  }
+  f.flush();
+  f.close();
+
+  if (escritos != TAM_CAPTURA_BMP) {
+    Serial.printf("-> Captura: solo se escribieron %u de %u bytes\n",
+                  (unsigned)escritos, (unsigned)TAM_CAPTURA_BMP);
+    return false;
+  }
+  return true;
+}
+
+// Verificación: se vuelve a abrir el archivo y se revisa el tamaño exacto y la
+// firma "BM" del BMP. (No se desmonta la SD: la usan también otros métodos.)
+bool verificarCaptura(const char* ruta) {
+  File v = SD.open(ruta, FILE_READ);
+  if (!v) { Serial.println("-> Captura: el archivo no aparece en la tarjeta"); return false; }
+  const size_t tam = v.size();
+  uint8_t firma[2] = {0, 0};
+  v.read(firma, 2);
+  v.close();
+  const bool ok = (tam == TAM_CAPTURA_BMP) && firma[0] == 'B' && firma[1] == 'M';
+  Serial.printf("-> Captura: archivo de %u de %u bytes, firma %c%c -> %s\n",
+                (unsigned)tam, (unsigned)TAM_CAPTURA_BMP,
+                firma[0] ? firma[0] : '?', firma[1] ? firma[1] : '?', ok ? "OK" : "MAL");
+  return ok;
+}
+
+// PBM de texto por Serial: copiar desde "P1" hasta antes de "FIN" y guardarlo
+// como captura.pbm (lo abren GIMP, IrfanView, Python/PIL...). En PBM 1 = negro.
+// El formato PBM solo admite blanco y negro: los colores aplican solo al .bmp.
+void enviarCapturaSerial(const uint8_t* buf, const char* nombre) {
+  Serial.println("-----INICIO CAPTURA-----");
+  Serial.printf("P1\n# %s\n%d %d\n", nombre, SCREEN_WIDTH, SCREEN_HEIGHT);
+  char linea[SCREEN_WIDTH / 2 + 1];
+  for (int y = 0; y < SCREEN_HEIGHT; y++) {
+    for (int mitad = 0; mitad < 2; mitad++) {            // 64 caracteres por línea
+      for (int i = 0; i < SCREEN_WIDTH / 2; i++)
+        linea[i] = pixelPantalla(buf, mitad * (SCREEN_WIDTH / 2) + i, y) ? '0' : '1';
+      linea[SCREEN_WIDTH / 2] = '\0';
+      Serial.println(linea);
+    }
+  }
+  Serial.println("-----FIN CAPTURA-----");
+}
+
+void capturarPantalla(const RtcDateTime& now) {
+  if (!ENABLE_SCREEN) return;
+  const uint8_t* buf = display.getBuffer();
+
+  char ruta[40];
+  if (now.IsValid())
+    snprintf(ruta, sizeof(ruta), "/cap_%04d%02d%02d_%02d%02d%02d.bmp",
+             now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute(), now.Second());
+  else
+    snprintf(ruta, sizeof(ruta), "/cap_%lu.bmp", (unsigned long)millis());
+
+  // Escritura del BMP y verificación; si falla se borra el archivo y se
+  // repite una vez. La SD sigue montada como la dejó setup().
+  bool okSD = false;
+  for (int intento = 1; intento <= 2 && sdOK && !okSD; intento++) {
+    if (intento > 1) { Serial.println("-> Captura: reintento"); SD.remove(ruta); }
+    okSD = guardarCapturaBMP(buf, ruta) && verificarCaptura(ruta);
+  }
+  Serial.printf("-> Captura %s: %s\n", ruta, okSD ? "guardada en la SD" : "NO se guardo en la SD");
+  if (CAPTURA_SERIAL) enviarCapturaSerial(buf, ruta);
+
+  // Confirmación: invertir la pantalla un instante (no modifica la imagen).
+  // 1 parpadeo = guardada en la SD; 3 parpadeos = falló la SD.
+  for (int i = 0; i < (okSD ? 1 : 3); i++) {
+    display.invertDisplay(true);  delay(120);
+    display.invertDisplay(false); delay(120);
+  }
+}
+
+// Pulsador de captura (antirrebote); pide la captura al presionarlo
+bool pedirCaptura = false;
+void leerBotonCaptura() {
+  static bool estable = HIGH, crudoAnt = HIGH;
+  static unsigned long cambioMs = 0;
+  const bool crudo = digitalRead(PIN_CAPTURA);
+  const unsigned long ahora = millis();
+  if (crudo != crudoAnt) { crudoAnt = crudo; cambioMs = ahora; }
+  if ((ahora - cambioMs) > DEBOUNCE_MS && crudo != estable) {
+    estable = crudo;
+    if (estable == LOW) pedirCaptura = true;
+  }
+}
+
+// ============================================================
 // SETUP
 // ============================================================
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOTON, INPUT_PULLUP);
+  pinMode(PIN_CAPTURA, INPUT_PULLUP);
 
   // -- INICIAR PANTALLA E I2C --
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -1068,6 +1385,7 @@ void loop() {
   static float ref_temperatura = NAN, ref_humedad = NAN, temperatura = NAN, humedad = NAN;
 
   leerBoton();   // se sondea en cada vuelta (~10 ms) para no perder pulsaciones
+  leerBotonCaptura();
 
   if (millis() - ultimaLecturaMs >= 500) {
     ultimaLecturaMs = millis();
@@ -1119,6 +1437,12 @@ void loop() {
   if (ENABLE_SCREEN && redibujar) {
     redibujar = false;
     dibujarPantalla(now, temperatura, humedad);
+  }
+
+  // Captura de pantalla: se toma del búfer ya dibujado (la imagen exacta de la OLED)
+  if (pedirCaptura) {
+    pedirCaptura = false;
+    capturarPantalla(now);
   }
 
   delay(10);
