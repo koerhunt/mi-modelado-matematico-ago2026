@@ -1,8 +1,9 @@
 /*
  * MINI ESTACIÓN T/H - MODELO AUTORREGRESIVO AR(p)
  * ===============================================
- * Implementación en ESP32 DevKit del cuaderno 08b_modelo_ar_p (generaliza
- * el sketch AR(1); con P_FIJO = 1 se reproduce el AR(1)):
+ * Misma base que el sketch MA(q) (muestreo, huecos, precarga, re-estimación
+ * periódica, pantallas, captura y SD), ahora con el modelo del cuaderno
+ * 08b_modelo_ar_p (con P_FIJO = 1 se reproduce el AR(1)):
  *
  *     X(t) = c + phi_1 X(t-1) + phi_2 X(t-2) + ... + phi_p X(t-p) + e(t)
  *
@@ -12,27 +13,40 @@
  *        - Se ajustan AR(1) ... AR(P_MAX) sobre LA MISMA muestra (se descartan
  *          los primeros P_MAX datos) y se calculan
  *              AIC = n ln(SSE/n) + 2k      BIC = n ln(SSE/n) + k ln(n),  k = p+1
- *        - PACF muestral (Durbin-Levinson) con bandas +-1.96/sqrt(N).
+ *          (respecto a -2 logL + 2k del sketch MA solo cambia una constante,
+ *          así que el p elegido es el mismo; por Serial se imprime también el
+ *          AIC gaussiano con la fórmula del MA).
+ *          Los 10 SSE salen de UNA sola factorización QR de Householder de
+ *          [X | y] (modelos anidados: SSE(q) = suma de z_j^2 para j > q, z = Q'y).
+ *        - PACF muestral: ecuaciones de Yule-Walker de orden k (Toeplitz, LDLT)
+ *          -> pacf(k) = phi_kk; bandas +-1.96/sqrt(N).
  *        - Se usa el p que minimiza el criterio elegido (CRITERIO_BIC), o un
  *          orden fijo si P_FIJO > 0.
  *   3. Estimación por mínimos cuadrados ordinarios con el p elegido
  *      (n = N - p filas, igual que el cuaderno):
- *          (Sxx)_ij = sum (X_i - Xm_i)(X_j - Xm_j)    (Sxy)_i = sum (X_i - Xm_i)(Y - Ym)
- *          Sxx phi = Sxy  (ecuaciones normales, Cholesky)    c = Ym - sum phi_i Xm_i
+ *          fila de X = [1, X(t-1), ..., X(t-p)],  y = X(t)
+ *          beta = (c, phi_1..phi_p) = argmin ||X beta - y||^2
+ *      resuelto con QR con pivoteo de columnas (igual que minimosCuadrados()
+ *      del sketch MA), sin formar las ecuaciones normales X'X.
  *   4. Estacionariedad: raíces de  lambda^p - phi_1 lambda^(p-1) - ... - phi_p = 0
- *      (Durand-Kerner); estacionario si max|lambda| < 1.
+ *      = autovalores de la matriz compañera (Eigen::EigenSolver);
+ *      estacionario si max|lambda| < 1.
  *      Media del proceso  mu = c / (1 - sum phi_i).
- *   5. Métricas de AJUSTE sobre la ventana (RMSE, MAE, MAPE, R2) y comparación
- *      contra el modelo de persistencia X(t) ~ X(t-1).
- *   6. En cada muestra se compara la lectura nueva contra la predicción a
- *      1 paso hecha en la muestra anterior: métricas FUERA DE MUESTRA.
- *   7. Pronóstico recursivo a h pasos:
+ *   5. Pronóstico recursivo a h pasos:
  *          X^(t+h) = c + sum phi_i X^(t+h-i),   X^(t+j) = X(t+j) si j <= 0
+ *      con error estándar por los pesos psi del AR(p).
+ *   6. Métricas de AJUSTE (residuales en la ventana, comparadas contra el
+ *      modelo de persistencia X(t) ~ X(t-1)) y FUERA DE MUESTRA a 1 paso
+ *      (en cada muestra se compara la lectura nueva con la predicción).
  *
  * El primer ajuste se hace al completar un ciclo de 24 h (288 muestras); después
- * el modelo (orden y coeficientes) se re-estima en cada muestra (ventana móvil
- * de las últimas 24 h). Al arrancar se recargan los últimos N registros de
- * /datos_clima.csv.
+ * el modelo (orden y coeficientes) se re-estima cada REAJUSTE_MUESTRAS muestras
+ * (12 = 1 h, como el MA; con 1 se re-estima en cada muestra). La duración se
+ * imprime por Serial; mientras tanto la pantalla muestra "Estimando...".
+ * Al arrancar se recargan los últimos N registros de /datos_clima.csv.
+ *
+ * TELEMETRÍA ESP-NOW (USAR_ESPNOW): en cada muestra se envía un paquete
+ * Telemetria al receptor macReceptor.
  *
  * PANTALLAS (pulsador en PIN_BOTON contra GND):
  *   Principal -> [Temperatura: modelo, diagnóstico, errores, gráfica, orden AIC, PACF]
@@ -41,7 +55,23 @@
  *   - Pulsación corta : siguiente pantalla (después de la última regresa a la principal).
  *   - Pulsación larga : regresa directo a la pantalla principal.
  *   - Sin pulsar durante TIMEOUT_PANTALLA_MS: regresa a la principal.
+ *
+ * CAPTURA DE PANTALLA (pulsador en PIN_CAPTURA contra GND):
+ *   Guarda lo que muestra la OLED en ese momento como /cap_AAAAMMDD_HHMMSS.bmp
+ *   en la SD (y en formato PBM por Serial si CAPTURA_SERIAL = true).
+ *   La pantalla se invierte un instante para confirmar (3 veces si falló la SD).
+ *
+ * El álgebra lineal usa Eigen (librería "ArduinoEigen" de hideakitai).
  */
+
+// Eigen (álgebra lineal). Librería "ArduinoEigen" de hideakitai, se instala
+// desde el Gestor de Librerías del IDE de Arduino. Se incluye primero para
+// evitar choques con macros de Arduino (igual que el sketch MA).
+#define EIGEN_STACK_ALLOCATION_LIMIT 0
+#include <ArduinoEigenDense.h>
+using Eigen::MatrixXd;
+using Eigen::VectorXd;
+typedef std::complex<double> Complejo;
 
 #include <WiFi.h>
 #include <esp_now.h>
@@ -56,7 +86,13 @@
 #include <SD.h>
 #include <math.h>
 #include <string.h>
-#include <complex>
+
+// IMPORTANTE: el IDE de Arduino escribe los prototipos de TODAS las funciones
+// justo antes de la primera función del archivo. Por eso los tipos que usan
+// esos prototipos (Complejo, MatrixXd, ModeloARp...) se declaran aquí arriba,
+// y SET_LOOP_TASK_STACK_SIZE (que es un macro que DEFINE una función) va al
+// final del archivo, nunca aquí.
+struct ModeloARp;
 
 // --- 1. DATOS WI-FI ---
 const char* ssid = "TemakaMB";
@@ -84,19 +120,26 @@ Adafruit_SHT31 sht31 = Adafruit_SHT31();
 #define SD_CS 5 // Pin CS de la MicroSD (SPI: SCK 18, MISO 19, MOSI 23)
 bool sdOK = false;
 
-// --- 5. CONFIGURACIÓN ESP-NOW ---
+// --- 5. ESP-NOW ---
+// USAR_ESPNOW: true -> se envía un paquete por muestra (cada INTERVALO_MIN min).
+// Ojo: emisor y receptor deben estar en el mismo canal Wi-Fi. Si el emisor se
+// conectó al router para el NTP, queda en el canal del router.
+#define USAR_ESPNOW  true
+
+// Formato del paquete (no cambiar sin actualizar el receptor)
 typedef struct {
   uint32_t contador;      // se incrementa en cada envío
   uint32_t uptime_ms;     // millis() del emisor
-  float    temperatura;   // sensor
-  float    humedad;       // humedad
+  float    temperatura;   // corregida
+  float    humedad;       // corregida
   uint32_t heap_libre;    // ESP.getFreeHeap() del emisor
-  uint8_t  estado;        // 0=ok, 1=advertencia, 2=error
+  uint8_t  estado;        // 0 = modelos AR listos, 1 = aún sin modelo, 2 = falla de la SD
 } __attribute__((packed)) Telemetria;
 
 Telemetria datosTelemetria;
 uint8_t macReceptor[] = {0x70, 0x4B, 0xCA, 0x23, 0xB7, 0xBC};
 esp_now_peer_info_t peerInfo;
+bool espnowOK = false;
 
 // --- 6. PULSADOR ---
 // Pulsador entre PIN_BOTON y GND (se usa la resistencia pull-up interna).
@@ -106,6 +149,20 @@ esp_now_peer_info_t peerInfo;
 #define PULSACION_LARGA_MS     800
 #define TIMEOUT_PANTALLA_MS    60000UL
 
+// --- 6b. CAPTURA DE PANTALLA ---
+// Segundo pulsador entre PIN_CAPTURA y GND (pull-up interna).
+// La imagen sale del búfer de la librería (lo que se envió a la OLED), así que
+// queda completa, sin los cortes que causa el refresco al tomar una foto.
+//   ESCALA_CAPTURA : cada píxel de la OLED se guarda como un cuadro de N x N
+//                    (1 -> 128x64, 4 -> 512x256 ~16 KB, máximo 8).
+//   CAPTURA_SERIAL : además, envía la imagen por Serial en formato PBM (texto).
+#define PIN_CAPTURA            33
+#define ESCALA_CAPTURA         4
+#define CAPTURA_SERIAL         true
+// Colores del .bmp en hexadecimal 0xRRGGBB (como en HTML)
+#define COLOR_CAPTURA_FONDO    0x000000      // negro
+#define COLOR_CAPTURA_PIXEL    0xFFFFFF      // blanco (original); 0x33B5FF = azul
+
 // --- 7. PARÁMETROS DEL MODELO ---
 // INTERVALO_MIN : minutos entre muestras del modelo (el sensor se sigue leyendo
 //                 cada 500 ms para la pantalla, pero al modelo, a la SD y a
@@ -114,15 +171,25 @@ esp_now_peer_info_t peerInfo;
 #define INTERVALO_MIN    5
 #define MUESTRAS_DIA     (24 * 60 / INTERVALO_MIN)     // 288 muestras = 24 h
 // N_VALORES     : valores en memoria por variable = ventana de ajuste (24 h).
-// N_MIN_AJUSTE  : valores mínimos para estimar el AR(p). Se espera un ciclo
+// N_MIN_AJUSTE  : valores mínimos para el primer ajuste. Se espera un ciclo
 //                 completo de 24 h (288 muestras) antes de estimar el modelo y
 //                 empezar a pronosticar el siguiente ciclo.
+// REAJUSTE_MUESTRAS: cada cuántas muestras se re-estima el modelo (12 = 1 h;
+//                 1 = en cada muestra, ventana móvil pura).
 // MAX_HUECO_MUESTRAS: huecos <= este número de muestras se rellenan con el
-//                 último valor; si son mayores se reinicia la serie.
+//                 último valor; si son mayores se aplica REINICIAR_EN_HUECO.
+// GUARDAR_SD    : false -> no se escriben datos_clima.csv ni modelo_ar_p.csv
+//                 (útil para pruebas; la precarga necesita que se escriban).
 #define N_VALORES          MUESTRAS_DIA
 #define N_MIN_AJUSTE       MUESTRAS_DIA                // 288 muestras = 24 h
+#define REAJUSTE_MUESTRAS  12
 #define MAX_HUECO_MUESTRAS 3                           // 15 min
 #define PRECARGAR_SD       true
+#define GUARDAR_SD         true
+// REINICIAR_EN_HUECO: true  -> un hueco largo (o reloj hacia atrás) borra la serie.
+//                     false -> se conserva la serie precargada de la SD y la
+//                              muestra nueva se agrega a continuación.
+#define REINICIAR_EN_HUECO false
 
 // ORDEN DEL MODELO
 // P_MAX        : orden máximo evaluado en la selección de p (cuaderno: 10).
@@ -131,7 +198,7 @@ esp_now_peer_info_t peerInfo;
 //                1..P_MAX -> se usa siempre ese orden (1 = AR(1) del sketch anterior).
 // CRITERIO_BIC : false -> se elige el p de menor AIC; true -> el de menor BIC
 //                (más parsimonioso). Solo aplica si P_FIJO = 0.
-#define P_MAX         10
+#define P_MAX         5
 #define P_FIJO        0
 #define CRITERIO_BIC  false
 
@@ -139,12 +206,41 @@ static_assert(P_MAX >= 1 && P_MAX <= 10, "P_MAX debe estar entre 1 y 10");
 static_assert(P_FIJO >= 0 && P_FIJO <= P_MAX, "P_FIJO debe estar entre 0 y P_MAX");
 static_assert(N_MIN_AJUSTE > 3 * P_MAX, "Serie demasiado corta para evaluar P_MAX");
 static_assert(N_MIN_AJUSTE <= N_VALORES, "N_MIN_AJUSTE no puede superar N_VALORES");
+static_assert(REAJUSTE_MUESTRAS >= 1, "REAJUSTE_MUESTRAS debe ser >= 1");
 
-// Gráficas: GRAF_HIST muestras de historia (8 h) + GRAF_FUT de pronóstico (~2.7 h) = 128 px
-#define GRAF_HIST  96
-#define GRAF_FUT   (SCREEN_WIDTH - GRAF_HIST)
-
-typedef std::complex<double> Complejo;
+// Gráficas (128 px de ancho = historia + pronóstico):
+//   GRAF_FUT_MIN   : horizonte del pronóstico en minutos (60 = 12 pasos de 5 min).
+//                    El AR(p) es recursivo: TODOS los pasos salen del modelo y la
+//                    trayectoria se acerca poco a poco a la media mu.
+//   GRAF_PX_PASO   : píxeles por paso del pronóstico (se "estira" para que se lea).
+//   GRAF_HIST      : columnas (px) de historia = 128 - GRAF_FUT (80 con 60 min a 4 px).
+//   GRAF_AGRUPAR   : mediciones que se compactan (promedian) en cada columna de
+//                    la historia. Tiempo visible = GRAF_HIST * GRAF_AGRUPAR * INTERVALO_MIN:
+//                      con GRAF_HIST = 80:  1 -> 6 h 40 min   2 -> 13 h 20 min   3 -> 20 h
+//   GRAF_Z         : z del intervalo de predicción (0 = sin banda; 1.96 = 95 %).
+//   GRAF_TOL_MEDIA : marca superior: triángulo si el pronóstico aún se distingue
+//                    de mu (|X^ - mu| >= tolerancia, en C o %); punto si ya llegó.
+#define GRAF_FUT_MIN    60
+#define GRAF_FUT_PASOS  (GRAF_FUT_MIN / INTERVALO_MIN)           // 12 pasos
+#define GRAF_PX_PASO    4
+#define GRAF_FUT        (GRAF_FUT_PASOS * GRAF_PX_PASO)          // 48 px
+#define GRAF_HIST       (SCREEN_WIDTH - GRAF_FUT)                // 80 px
+#define GRAF_AGRUPAR    2
+#define GRAF_HIST_MUESTRAS (GRAF_HIST * GRAF_AGRUPAR)             // búfer de la gráfica
+#define GRAF_Z          0.0f
+#define GRAF_TOL_MEDIA  0.05f
+// Escala vertical AUTOMÁTICA: se ajusta a lo visible (lecturas, predicciones
+// a 1 paso y pronóstico) y deja un margen arriba y abajo.
+//   GRAF_MARGEN    : margen en cada lado, como fracción del rango (0.15 = 15 %).
+//   GRAF_RANGO_MIN : rango mínimo de la escala (C o %), para que la variación
+//                    pequeña no se exagere cuando los datos casi no cambian.
+#define GRAF_MARGEN     0.15f
+#define GRAF_RANGO_MIN  1.0f
+// Escala fija opcional (NAN = automática). Ej.: GRAF_T_MIN 0.0f, GRAF_T_MAX 50.0f
+#define GRAF_T_MIN      NAN
+#define GRAF_T_MAX      NAN
+#define GRAF_H_MIN      NAN
+#define GRAF_H_MAX      NAN
 
 // ============================================================
 // BUFFER CIRCULAR: últimos N valores
@@ -166,8 +262,6 @@ struct Serie {
   float get(int i) const { return buf[(head - count + i + 2 * N_VALORES) % N_VALORES]; }
   float ultimo()   const { return get(count - 1); }
 
-  // Copia la serie en orden cronológico a un arreglo lineal
-  void copiar(float* out) const { for (int i = 0; i < count; i++) out[i] = get(i); }
 };
 
 // ============================================================
@@ -200,121 +294,138 @@ struct Metricas {
 };
 
 // ============================================================
-// ÁLGEBRA PARA MCO
+// ÁLGEBRA DEL AR(p)  (todo con Eigen)
 // ============================================================
-// Arreglo lineal de trabajo (la serie en orden cronológico). Se comparte entre
-// ambos modelos porque se estiman uno después del otro.
-static float gLin[N_VALORES];
+// Convención usada en todas las funciones:
+//   x    : la serie (vector de N valores, x(0) = más antiguo)
+//   beta : parámetros = (c, phi_1, ..., phi_p)  -> tamaño p + 1
+
+// Tolerancia de dependencia lineal entre columnas (rezagos casi colineales o
+// serie constante). Equivale al chequeo cond(Sxx) del cuaderno.
+#define TOL_RANGO  1e-9
 
 /*
- * productosCruzados
- * -----------------
- * Regresión Y(t) = c + sum_{i=1..k} phi_i X(t-i) con filas t = inicio..N-1.
- * Devuelve n (nº de filas) y llena, con desviaciones respecto a las medias:
- *   M  (k x k, renglón de largo k) = Sxx      b (k) = Sxy
- *   xm (k) = medias de X(t-i)   ym = media de Y   syy = sum (Y - Ym)^2
- * Como cada columna se centra con su propia media sobre las MISMAS filas, el
- * bloque superior-izquierdo p x p de M es el Sxx del AR(p) con esa muestra.
+ * matrizRezagos
+ * -------------
+ * Regresión del AR(k) con filas t = inicio..N-1:
+ *       fila r de X = [1, x(t-1), ..., x(t-k)]     y(r) = x(t),   t = inicio + r
  */
-static int productosCruzados(const float* v, int N, int k, int inicio,
-                             double* M, double* b, double* xm, double& ym, double& syy) {
-  int n = N - inicio;
-  if (n <= k + 1) return 0;
-
-  ym = 0;
-  for (int i = 0; i < k; i++) xm[i] = 0;
-  for (int t = inicio; t < N; t++) {
-    ym += v[t];
-    for (int i = 0; i < k; i++) xm[i] += v[t - 1 - i];
-  }
-  ym /= n;
-  for (int i = 0; i < k; i++) xm[i] /= n;
-
-  syy = 0;
-  for (int i = 0; i < k; i++) { b[i] = 0; for (int j = 0; j < k; j++) M[i * k + j] = 0; }
-  double d[P_MAX];
-  for (int t = inicio; t < N; t++) {
-    double dy = v[t] - ym;
-    for (int i = 0; i < k; i++) d[i] = v[t - 1 - i] - xm[i];
-    syy += dy * dy;
-    for (int i = 0; i < k; i++) {
-      b[i] += d[i] * dy;
-      for (int j = 0; j <= i; j++) M[i * k + j] += d[i] * d[j];
-    }
-  }
-  for (int i = 0; i < k; i++)
-    for (int j = i + 1; j < k; j++) M[i * k + j] = M[j * k + i];
-  return n;
+void matrizRezagos(const VectorXd& x, int k, int inicio, MatrixXd& X, VectorXd& y) {
+  const int n = x.size() - inicio;
+  X.resize(n, k + 1);
+  X.col(0).setOnes();
+  for (int i = 1; i <= k; i++) X.col(i) = x.segment(inicio - i, n);   // x(t-i)
+  y = x.tail(n);
 }
 
 /*
- * resolverSPD
- * -----------
- * Resuelve el bloque p x p de M (renglón de largo ld) * x = b por Cholesky.
- * Devuelve false si la matriz es singular o está muy mal condicionada
- * (rezagos casi colineales), equivalente al chequeo cond(Sxx) del cuaderno.
+ * minimosCuadrados  (igual que el sketch MA)
+ * ----------------
+ * beta que minimiza || X * beta - y ||^2, resuelto con QR (pivoteo de
+ * columnas), que es numéricamente más estable que las ecuaciones normales.
+ * Devuelve false si las columnas de X son linealmente dependientes.
  */
-static bool resolverSPD(const double* M, int ld, const double* b, int p, double* x) {
-  double L[P_MAX * P_MAX];
-  double diagMax = 0;
-  for (int i = 0; i < p; i++) diagMax = fmax(diagMax, M[i * ld + i]);
-  if (!(diagMax > 0)) return false;
-
-  for (int i = 0; i < p; i++) {
-    for (int j = 0; j <= i; j++) {
-      double s = M[i * ld + j];
-      for (int k = 0; k < j; k++) s -= L[i * P_MAX + k] * L[j * P_MAX + k];
-      if (i == j) {
-        if (s <= 1e-12 * diagMax) return false;
-        L[i * P_MAX + i] = sqrt(s);
-      } else {
-        L[i * P_MAX + j] = s / L[j * P_MAX + j];
-      }
-    }
-  }
-  double z[P_MAX];
-  for (int i = 0; i < p; i++) {                          // L z = b
-    double s = b[i];
-    for (int k = 0; k < i; k++) s -= L[i * P_MAX + k] * z[k];
-    z[i] = s / L[i * P_MAX + i];
-  }
-  for (int i = p - 1; i >= 0; i--) {                     // L^T x = z
-    double s = z[i];
-    for (int k = i + 1; k < p; k++) s -= L[k * P_MAX + i] * x[k];
-    x[i] = s / L[i * P_MAX + i];
-  }
+bool minimosCuadrados(const MatrixXd& X, const VectorXd& y, VectorXd& beta) {
+  Eigen::ColPivHouseholderQR<MatrixXd> qr(X);
+  qr.setThreshold(TOL_RANGO);
+  if (qr.rank() < X.cols()) return false;
+  beta = qr.solve(y);
   return true;
+}
+
+/*
+ * sseAnidadosQR  (selección del orden con UNA sola factorización)
+ * -------------
+ * Arma la matriz aumentada A = [X | y] con filas t = K..N-1,
+ *       X = [1, x(t-1), ..., x(t-K)],   y = x(t)
+ * y la factoriza con QR de Householder (sin pivoteo, para respetar el orden
+ * de las columnas) IN SITU, sobre la misma A, para no duplicar ~27 KB de heap:
+ *
+ *       A = Q R,     z = última columna de R  (= Q' y)
+ *
+ * Como Q es ortogonal y los modelos están anidados (el AR(q) usa las primeras
+ * q+1 columnas de X), el SSE de CADA orden sale de la misma R:
+ *
+ *       SSE(q) = sum_{j = q+1 .. K+1} z_j^2
+ *
+ * sse(q) = NAN si alguna columna 1..q es (casi) dependiente de las anteriores.
+ * n = número de filas (común a todos los órdenes).
+ */
+void sseAnidadosQR(const VectorXd& x, int K, VectorXd& sse, int& n) {
+  n = x.size() - K;
+  MatrixXd A(n, K + 2);
+  A.col(0).setOnes();
+  for (int i = 1; i <= K; i++) A.col(i) = x.segment(K - i, n);   // x(t-i)
+  A.col(K + 1) = x.tail(n);                                      // y = x(t)
+  const VectorXd normas = A.colwise().norm().transpose();
+
+  Eigen::HouseholderQR<Eigen::Ref<MatrixXd>> qr(A);     // R queda en el triángulo superior de A
+  const VectorXd z = A.col(K + 1).head(K + 2);
+
+  sse = VectorXd::Constant(K + 1, NAN);                 // índice = q
+  for (int q = 0; q <= K; q++) {
+    if (fabs(A(q, q)) <= TOL_RANGO * normas(q)) break;  // columna dependiente
+    sse(q) = z.segment(q + 1, K + 1 - q).squaredNorm();
+  }
+}
+
+/*
+ * pacfYuleWalker
+ * --------------
+ * ACF muestral (dividida entre N, igual que el cuaderno) y PACF: para cada
+ * orden k se resuelven las ecuaciones de Yule-Walker  R_k phi = r(1..k)
+ * (R_k = matriz de Toeplitz de autocorrelaciones, LDLT) y pacf(k) = phi_k.
+ * Da lo mismo que Durbin-Levinson (statsmodels: pacf(method="ldb")).
+ * pacf(0) = 1; NAN donde no se pudo calcular.
+ */
+void pacfYuleWalker(const VectorXd& x, int K, VectorXd& pacf) {
+  const int N = x.size();
+  pacf = VectorXd::Constant(K + 1, NAN);
+  const VectorXd xc = x.array() - x.mean();
+  VectorXd r(K + 1);
+  for (int k = 0; k <= K; k++) r(k) = xc.head(N - k).dot(xc.tail(N - k)) / N;
+  if (r(0) <= 1e-12) return;                            // serie constante
+  r /= r(0);
+
+  pacf(0) = 1.0;
+  for (int k = 1; k <= K; k++) {
+    MatrixXd Rk(k, k);
+    for (int i = 0; i < k; i++)
+      for (int j = 0; j < k; j++) Rk(i, j) = r(std::abs(i - j));
+    Eigen::LDLT<MatrixXd> ldlt(Rk);
+    if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) break;
+    pacf(k) = ldlt.solve(r.segment(1, k))(k - 1);
+  }
 }
 
 /*
  * raicesCaracteristicas
  * ---------------------
- * Raíces de lambda^p - phi_1 lambda^(p-1) - ... - phi_p = 0 (Durand-Kerner).
+ * Raíces de lambda^p - phi_1 lambda^(p-1) - ... - phi_p = 0 como autovalores
+ * de la matriz compañera (igual que esInvertible() del sketch MA):
+ *
+ *          | phi_1 phi_2 ... phi_p |
+ *     C =  |   1     0   ...   0   |
+ *          |   0     1   ...   0   |
+ *
+ * Devuelve false si el cálculo de autovalores falla.
  */
-static void raicesCaracteristicas(const double* phi, int p, Complejo* z) {
-  if (p == 1) { z[0] = Complejo(phi[0], 0); return; }
-  auto evaluar = [&](Complejo x) {                       // Horner
-    Complejo r(1, 0);
-    for (int i = 0; i < p; i++) r = r * x - phi[i];
-    return r;
-  };
-  const Complejo semilla(0.4, 0.9);
-  z[0] = Complejo(1, 0);
-  for (int i = 1; i < p; i++) z[i] = z[i - 1] * semilla;
-  for (int iter = 0; iter < 500; iter++) {
-    double cambio = 0;
-    for (int i = 0; i < p; i++) {
-      Complejo den(1, 0);
-      for (int j = 0; j < p; j++) if (j != i) den *= (z[i] - z[j]);
-      if (std::abs(den) < 1e-300) den = Complejo(1e-12, 0);
-      Complejo delta = evaluar(z[i]) / den;
-      z[i] -= delta;
-      cambio = fmax(cambio, std::abs(delta));
-    }
-    if (cambio < 1e-13) break;
-  }
+bool raicesCaracteristicas(const double* phi, int p, Complejo* z) {
+  MatrixXd C = MatrixXd::Zero(p, p);
+  for (int j = 0; j < p; j++) C(0, j) = phi[j];
+  for (int i = 1; i < p; i++) C(i, i - 1) = 1.0;
+  Eigen::EigenSolver<MatrixXd> es(C, false);            // false: solo autovalores
+  if (es.info() != Eigen::Success) return false;
+  for (int i = 0; i < p; i++) z[i] = es.eigenvalues()(i);
+  return true;
 }
 
+// Copia la ventana (buffer circular) a un vector de Eigen, en orden cronológico
+VectorXd serieAVector(const Serie& s) {
+  VectorXd x(s.count);
+  for (int i = 0; i < s.count; i++) x(i) = s.get(i);
+  return x;
+}
 // ============================================================
 // MODELO AR(p) DE UNA VARIABLE (temperatura o humedad)
 // ============================================================
@@ -323,6 +434,7 @@ struct ModeloARp {
   const char* letra;     // "T" / "H"
   const char* unidad;
   float lo, hi;          // límites físicos del pronóstico
+  float escMin, escMax;  // escala fija de la gráfica (NAN = automática)
 
   Serie serie;
 
@@ -338,9 +450,10 @@ struct ModeloARp {
   // --- Modelo estimado con el orden elegido (cuaderno, pasos 1 a 11) ---
   bool   ok = false;
   int    p = 0;                     // orden en uso
+  int    nAjuste = 0;               // N de la ventana usada en el último ajuste
   int    nFilas = 0;                // n = N - p
   double xMedia[P_MAX], yMedia = 0;
-  double phi[P_MAX], c = NAN;
+  double phi[P_MAX] = {0}, c = NAN;
   double sigma2 = NAN;              // SSE / (n - p - 1)
   double sumaPhi = NAN, radioMax = NAN;
   Complejo raices[P_MAX];
@@ -353,13 +466,17 @@ struct ModeloARp {
   int      pEval    = 0;     // orden del modelo que hizo predEval
   Metricas unPaso;
 
-  // --- Historia corta para la gráfica ---
-  float histReal[GRAF_HIST];
-  float histPred[GRAF_HIST];
+  // --- Historia para la gráfica (GRAF_AGRUPAR mediciones por columna) ---
+  float histReal[GRAF_HIST_MUESTRAS];
+  float histPred[GRAF_HIST_MUESTRAS];
   int   histHead = 0, histCount = 0;
 
-  ModeloARp(const char* n, const char* l, const char* u, float lo_, float hi_)
-    : nombre(n), letra(l), unidad(u), lo(lo_), hi(hi_) {}
+  ModeloARp(const char* n, const char* l, const char* u, float lo_, float hi_,
+            float escMin_ = NAN, float escMax_ = NAN)
+    : nombre(n), letra(l), unidad(u), lo(lo_), hi(hi_), escMin(escMin_), escMax(escMax_) {
+    for (int i = 0; i <= P_MAX; i++) aic[i] = bic[i] = rmseSel[i] = pacf[i] = NAN;
+    for (int i = 0; i < P_MAX; i++) xMedia[i] = NAN;
+  }
 
   float media() const {                       // mu = c / (1 - sum phi)
     if (!estacionario() || fabs(1.0 - sumaPhi) < 1e-12) return NAN;
@@ -372,121 +489,113 @@ struct ModeloARp {
   }
 
   // ---------- Selección de p: AIC, BIC y PACF ----------
-  void seleccionar(const float* v, int N) {
+  // AR(1)..AR(P_MAX) sobre las MISMAS filas t = P_MAX..N-1 (una sola QR).
+  void seleccionar(const VectorXd& x) {
+    const int N = x.size();
     selOk = false;
     pAic = pBic = pPacf = 0;
-    for (int q = 0; q <= P_MAX; q++) aic[q] = bic[q] = rmseSel[q] = NAN;
+    for (int q = 0; q <= P_MAX; q++) aic[q] = bic[q] = rmseSel[q] = pacf[q] = NAN;
 
-    double M[P_MAX * P_MAX], b[P_MAX], xm[P_MAX], ym, syy;
-    nSel = productosCruzados(v, N, P_MAX, P_MAX, M, b, xm, ym, syy);
-    if (nSel > 0) {
-      double mejorA = INFINITY, mejorB = INFINITY;
-      for (int q = 1; q <= P_MAX; q++) {
-        double ph[P_MAX];
-        if (!resolverSPD(M, P_MAX, b, q, ph)) continue;
-        double sse = syy;                     // SSE = Syy - phi . Sxy
-        for (int i = 0; i < q; i++) sse -= ph[i] * b[i];
-        if (sse < 1e-12) sse = 1e-12;
-        double ll = nSel * log(sse / nSel);
-        aic[q] = ll + 2.0 * (q + 1);
-        bic[q] = ll + (q + 1) * log((double)nSel);
-        rmseSel[q] = sqrt(sse / nSel);
-        if (aic[q] < mejorA) { mejorA = aic[q]; pAic = q; }
-        if (bic[q] < mejorB) { mejorB = bic[q]; pBic = q; }
-      }
-      selOk = (pAic > 0);
-    }
+    VectorXd sse;
+    sseAnidadosQR(x, P_MAX, sse, nSel);
 
-    // ACF (dividida entre N, igual que el cuaderno) y PACF por Durbin-Levinson
-    double m = 0;
-    for (int t = 0; t < N; t++) m += v[t];
-    m /= N;
-    double r[P_MAX + 1];
-    for (int k = 0; k <= P_MAX; k++) {
-      double s = 0;
-      for (int t = 0; t + k < N; t++) s += (v[t] - m) * (v[t + k] - m);
-      r[k] = s / N;
+    double mejorA = INFINITY, mejorB = INFINITY;
+    for (int q = 1; q <= P_MAX; q++) {
+      if (isnan(sse(q))) break;                         // rezago q dependiente
+      const double s  = fmax(sse(q), 1e-12);
+      const double ll = nSel * log(s / nSel);
+      aic[q] = ll + 2.0 * (q + 1);
+      bic[q] = ll + (q + 1) * log((double)nSel);
+      rmseSel[q] = sqrt(s / nSel);
+      if (aic[q] < mejorA) { mejorA = aic[q]; pAic = q; }
+      if (bic[q] < mejorB) { mejorB = bic[q]; pBic = q; }
     }
-    for (int q = 0; q <= P_MAX; q++) pacf[q] = NAN;
+    selOk = (pAic > 0);
+
+    // PACF (Yule-Walker con LDLT) y último retardo fuera de las bandas
+    VectorXd pc;
+    pacfYuleWalker(x, P_MAX, pc);
     banda = 1.96f / sqrtf((float)N);
-    if (r[0] <= 1e-12) return;
-    for (int k = P_MAX; k >= 0; k--) r[k] /= r[0];
-
-    double ant[P_MAX], nue[P_MAX];
-    pacf[0] = 1.0;
-    for (int k = 1; k <= P_MAX; k++) {
-      double pk;
-      if (k == 1) {
-        pk = r[1];
-        nue[0] = pk;
-      } else {
-        double num = r[k], den = 1.0;
-        for (int j = 0; j < k - 1; j++) { num -= ant[j] * r[k - 1 - j]; den -= ant[j] * r[j + 1]; }
-        if (fabs(den) < 1e-12) break;
-        pk = num / den;
-        for (int j = 0; j < k - 1; j++) nue[j] = ant[j] - pk * ant[k - 2 - j];
-        nue[k - 1] = pk;
-      }
-      pacf[k] = pk;
-      if (fabs(pk) > banda) pPacf = k;
-      for (int j = 0; j < k; j++) ant[j] = nue[j];
+    for (int k = 0; k <= P_MAX; k++) {
+      pacf[k] = pc(k);
+      if (k > 0 && !isnan(pc(k)) && fabs(pc(k)) > banda) pPacf = k;
     }
   }
 
-  // ---------- Estimación por MCO con el orden elegido ----------
-  void estimar() {
-    ok = false;
-    nFilas = 0;
-    if (serie.count < N_MIN_AJUSTE) return;
-
+  // ---------- Ajuste: selección de p + MCO sobre la ventana ----------
+  // Devuelve false si no se pudo estimar; en ese caso se conserva el modelo
+  // anterior (si lo había), igual que el sketch MA.
+  bool ajustar() {
     const int N = serie.count;
-    serie.copiar(gLin);
-    const float* v = gLin;
+    if (N < N_MIN_AJUSTE) return false;
 
-    seleccionar(v, N);
-    int q = (P_FIJO > 0) ? P_FIJO : (CRITERIO_BIC ? pBic : pAic);
-    if (q < 1) return;
+    const VectorXd x = serieAVector(serie);
 
-    // Sxx, Sxy, medias con n = N - q filas
-    double M[P_MAX * P_MAX], b[P_MAX], syy;
-    nFilas = productosCruzados(v, N, q, q, M, b, xMedia, yMedia, syy);
-    if (nFilas == 0 || !resolverSPD(M, q, b, q, phi)) return;
-
-    p = q;
-    c = yMedia;
-    sumaPhi = 0;
-    for (int i = 0; i < p; i++) { c -= phi[i] * xMedia[i]; sumaPhi += phi[i]; }
-
-    // Residuales del ajuste: RMSE, MAE, MAPE, R2 y persistencia
-    ajuste.limpiar();
-    double ssePers = 0;
-    for (int t = p; t < N; t++) {
-      double yh = c;
-      for (int i = 0; i < p; i++) yh += phi[i] * v[t - 1 - i];
-      ajuste.agregar(v[t], (float)yh);
-      double ep = (double)v[t] - v[t - 1];
-      ssePers += ep * ep;
+    seleccionar(x);
+    const int pp = (P_FIJO > 0) ? P_FIJO : (CRITERIO_BIC ? pBic : pAic);
+    if (pp < 1) {
+      Serial.printf("[%s] sin orden valido (rezagos colineales): se conserva el modelo anterior\n", nombre);
+      return false;
     }
-    sigma2   = (nFilas > p + 1) ? ajuste.sSq / (nFilas - p - 1) : NAN;
-    rmsePers = sqrt(ssePers / nFilas);
 
-    // Estacionariedad
-    raicesCaracteristicas(phi, p, raices);
-    radioMax = 0;
-    for (int i = 0; i < p; i++) radioMax = fmax(radioMax, std::abs(raices[i]));
+    // MCO con el p elegido: n = N - p filas (cuaderno). El resultado se guarda
+    // en el modelo solo si la estimación tiene éxito.
+    MatrixXd X;
+    VectorXd y, beta;
+    matrizRezagos(x, pp, pp, X, y);
+    if (!minimosCuadrados(X, y, beta)) {
+      Serial.printf("[%s] X de rango incompleto con p=%d: se conserva el modelo anterior\n", nombre, pp);
+      return false;
+    }
+    const VectorXd res = y - X * beta;                  // residuales e(t)
+
+    p       = pp;
+    nFilas  = X.rows();
+    nAjuste = N;
+    c       = beta(0);
+    yMedia  = y.mean();
+    for (int i = 0; i < P_MAX; i++) {
+      phi[i]    = (i < p) ? beta(i + 1) : 0.0;
+      xMedia[i] = (i < p) ? X.col(i + 1).mean() : NAN;
+    }
+    sumaPhi = beta.tail(p).sum();
+
+    // Métricas de ajuste (pred = y - e) y modelo de persistencia X(t) ~ X(t-1)
+    ajuste.limpiar();
+    for (int r = 0; r < nFilas; r++) ajuste.agregar(y(r), y(r) - res(r));
+    sigma2   = (nFilas > p + 1) ? res.squaredNorm() / (nFilas - p - 1) : NAN;
+    rmsePers = sqrt((y - X.col(1)).squaredNorm() / nFilas);
+
+    // Estacionariedad: raíces = autovalores de la matriz compañera
+    radioMax = NAN;
+    if (raicesCaracteristicas(phi, p, raices)) {
+      radioMax = 0;
+      for (int i = 0; i < p; i++) radioMax = fmax(radioMax, std::abs(raices[i]));
+    }
+
     ok = true;
+    predSig = pronostico1();                  // pronóstico con los nuevos parámetros
+    return true;
+  }
+
+  // AIC gaussiano con la fórmula del sketch MA (-2 logL + 2k, k = p + 2),
+  // sobre las nFilas residuales del ajuste. Solo para comparar entre modelos.
+  double aicGauss() const {
+    if (!ok || !(ajuste.sSq > 0) || nFilas <= 0) return NAN;
+    const double s2 = ajuste.sSq / nFilas;
+    return nFilas * (log(2.0 * M_PI * s2) + 1.0) + 2.0 * (p + 2);
   }
 
   // Pronóstico recursivo: out[h-1] = X^(t+h), h = 1..H
   void trayectoria(float* out, int H) const {
     if (!ok || serie.count < p) { for (int h = 0; h < H; h++) out[h] = NAN; return; }
+    const Eigen::Map<const VectorXd> ph(phi, p);      // (phi_1 .. phi_p), sin copiar
     double w[P_MAX];                                  // w[i] = X(t-i)
     for (int i = 0; i < p; i++) w[i] = serie.get(serie.count - 1 - i);
     for (int h = 0; h < H; h++) {
-      double x = c;
-      for (int i = 0; i < p; i++) x += phi[i] * w[i];
+      const double x = c + ph.dot(Eigen::Map<const VectorXd>(w, p));
       for (int i = p - 1; i > 0; i--) w[i] = w[i - 1];
-      w[0] = x;
+      w[0] = x;                                       // se recursa con el valor sin recortar
       float f = (float)x;
       if (f < lo) f = lo;
       if (f > hi) f = hi;
@@ -496,42 +605,65 @@ struct ModeloARp {
 
   float pronostico1() const { float f; trayectoria(&f, 1); return f; }
 
-  float histRealAt(int i) const { return histReal[(histHead - histCount + i + 2 * GRAF_HIST) % GRAF_HIST]; }
-  float histPredAt(int i) const { return histPred[(histHead - histCount + i + 2 * GRAF_HIST) % GRAF_HIST]; }
+  // Error estándar del pronóstico a h pasos con los pesos psi del AR(p):
+  //   psi_0 = 1,  psi_j = sum_{i=1..min(j,p)} phi_i psi_{j-i}
+  //   Var[e(t+h|t)] = sigma2 * (psi_0^2 + ... + psi_{h-1}^2)
+  // se[h-1] = error a h pasos, h = 1..H (H <= GRAF_FUT_PASOS)
+  void errorTrayectoria(float* se, int H) const {
+    double psi[GRAF_FUT_PASOS], v = 0;
+    for (int j = 0; j < H; j++) {
+      // psi_j = (phi_1..phi_m) . (psi_{j-1}..psi_{j-m}),  m = min(j, p)
+      const int m = (j < p) ? j : p;
+      const double s = (j == 0) ? 1.0
+        : Eigen::Map<const VectorXd>(phi, m).dot(Eigen::Map<const VectorXd>(psi + j - m, m).reverse());
+      psi[j] = s;
+      v += s * s;
+      se[j] = (ok && !isnan(sigma2)) ? (float)sqrt(sigma2 * v) : NAN;
+    }
+  }
+
+  float histRealAt(int i) const { return histReal[(histHead - histCount + i + 2 * GRAF_HIST_MUESTRAS) % GRAF_HIST_MUESTRAS]; }
+  float histPredAt(int i) const { return histPred[(histHead - histCount + i + 2 * GRAF_HIST_MUESTRAS) % GRAF_HIST_MUESTRAS]; }
 
   // Registra una lectura real. Si evaluar = true se acumula el error de la
-  // predicción hecha para esta muestra.
+  // predicción hecha para esta muestra. El modelo NO se re-estima aquí
+  // (eso lo hace ajustarModelos() cada REAJUSTE_MUESTRAS muestras).
   void actualizar(float x, bool evaluar) {
     predEval = evaluar ? predSig : NAN;
-    pEval    = ok ? p : 0;
+    pEval    = isnan(predEval) ? 0 : p;
     if (!isnan(predEval)) unPaso.agregar(x, predEval);
 
     histReal[histHead] = x;
     histPred[histHead] = predEval;
-    histHead = (histHead + 1) % GRAF_HIST;
-    if (histCount < GRAF_HIST) histCount++;
+    histHead = (histHead + 1) % GRAF_HIST_MUESTRAS;
+    if (histCount < GRAF_HIST_MUESTRAS) histCount++;
 
     serie.push(x);
-    estimar();
-    predSig = pronostico1();
+    predSig = pronostico1();                  // con los parámetros vigentes
   }
 
-  // Hubo un hueco largo: la serie deja de ser equiespaciada y se reinicia.
-  // Las métricas a 1 paso acumuladas se conservan.
+  // Hueco largo con REINICIAR_EN_HUECO: se borra la serie pero se conservan
+  // los parámetros (igual que el MA); se vuelve a pronosticar en cuanto haya
+  // p valores y se re-estima al completar otra vez N_MIN_AJUSTE.
   void reiniciar() {
     serie.limpiar();
     histHead = histCount = 0;
-    ok = selOk = false;
-    p = 0;
     predSig = predEval = NAN;
   }
 };
 
-ModeloARp arT("Temperatura", "T", "C", -INFINITY, INFINITY);
-ModeloARp arH("Humedad", "H", "%", 0.0f, 100.0f);
+ModeloARp arT("Temperatura", "T", "C", -INFINITY, INFINITY, GRAF_T_MIN, GRAF_T_MAX);
+ModeloARp arH("Humedad", "H", "%", 0.0f, 100.0f, GRAF_H_MIN, GRAF_H_MAX);
 
 uint32_t ultimaMuestraAbs = 0;   // nº de intervalo (desde 2000-01-01) de la última muestra
 bool     hayMuestra = false;
+int      muestrasDesdeAjuste = 0;
+unsigned long duracionAjusteMs = 0;
+
+int minutosReajuste() {
+  int faltan = REAJUSTE_MUESTRAS - muestrasDesdeAjuste;
+  return (faltan > 0 ? faltan : 0) * INTERVALO_MIN;
+}
 
 /*
  * registrarMuestra
@@ -540,35 +672,67 @@ bool     hayMuestra = false;
  * variables manejando los huecos. Devuelve true si se procesó (intervalo nuevo).
  */
 bool registrarMuestra(uint32_t muestraAbs, float t, float h) {
+  bool evaluar = true;
   if (hayMuestra) {
     int64_t salto = (int64_t)muestraAbs - (int64_t)ultimaMuestraAbs;
     if (salto == 0) return false;                       // mismo intervalo
     if (salto < 0 || salto > MAX_HUECO_MUESTRAS) {      // reloj hacia atrás o hueco largo
-      Serial.printf("-> Hueco de %ld min: se reinicia la serie\n", (long)(salto * INTERVALO_MIN));
-      arT.reiniciar();
-      arH.reiniciar();
+      // La predicción pendiente se hizo antes del hueco: no se evalúa.
+      evaluar = false;
+      if (REINICIAR_EN_HUECO) {
+        Serial.printf("-> Hueco de %ld min: se reinicia la serie\n", (long)(salto * INTERVALO_MIN));
+        arT.reiniciar();
+        arH.reiniciar();
+      } else {
+        Serial.printf("-> Hueco de %ld min: se conserva la serie\n", (long)(salto * INTERVALO_MIN));
+      }
     } else {
       // Huecos cortos: se repite el último valor (sin evaluar errores)
       for (int64_t i = 1; i < salto; i++) {
         arT.actualizar(arT.serie.ultimo(), false);
         arH.actualizar(arH.serie.ultimo(), false);
+        muestrasDesdeAjuste++;
       }
     }
   }
-  arT.actualizar(t, true);
-  arH.actualizar(h, true);
+  arT.actualizar(t, evaluar);
+  arH.actualizar(h, evaluar);
+  muestrasDesdeAjuste++;
   ultimaMuestraAbs = muestraAbs;
   hayMuestra = true;
   return true;
+}
+
+bool necesitaAjuste() {
+  if (arT.serie.count < N_MIN_AJUSTE) return false;
+  return !arT.ok || !arH.ok || muestrasDesdeAjuste >= REAJUSTE_MUESTRAS;
+}
+
+void ajustarModelos() {
+  if (ENABLE_SCREEN) {
+    display.fillRect(0, 54, SCREEN_WIDTH, 10, SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setCursor(0, 54);
+    display.print("Estimando AR(p)...");
+    display.display();
+  }
+  unsigned long t0 = millis();
+  arT.ajustar();
+  arH.ajustar();
+  duracionAjusteMs = millis() - t0;
+  muestrasDesdeAjuste = 0;
+  Serial.printf("-> AR re-estimado en %lu ms: T AR(%d), H AR(%d)\n",
+                duracionAjusteMs, arT.p, arH.p);
 }
 
 /*
  * precargarDesdeSD
  * ----------------
  * Lee el final de /datos_clima.csv y vuelve a pasar los últimos ~N registros
- * por registrarMuestra(). Acepta los dos formatos usados por los sketches:
+ * por registrarMuestra() (sin estimar: el ajuste se hace una sola vez al
+ * terminar). Acepta los dos formatos usados por los sketches:
  *   Fecha,Hora,T,H                                     (sketch base)
- *   Fecha,Hora,T_orig,H_orig,T_corr,H_corr[,pred...]   (sketches GM / AR / este)
+ *   Fecha,Hora,T_orig,H_orig,T_corr,H_corr[,pred...]   (sketches GM / MA / este)
  */
 void precargarDesdeSD() {
   File f = SD.open("/datos_clima.csv", FILE_READ);
@@ -699,8 +863,9 @@ void dibujarModelo(const ModeloARp& m) {
   }
   fmt(s, sizeof(s), m.predSig, 2);
   display.printf("Pred +%dm: %s %s\n", INTERVALO_MIN, s, m.unidad);
+  // Último renglón solo si cabe (p <= 6)
   if (display.getCursorY() <= SCREEN_HEIGHT - 8)
-    display.printf("Orden: %s (max %d)", nombreCriterio(), P_MAX);
+    display.printf("Ord:%s Reaj:%dm", nombreCriterio(), minutosReajuste());
 }
 
 // Estacionariedad, media, varianza y comparación con persistencia
@@ -737,46 +902,171 @@ void dibujarErrores(const ModeloARp& m) {
   display.print("Ajuste=ventana N");
 }
 
+/*
+ * dibujarGrafica
+ * --------------
+ *   Renglón 0  : "T AR(3) 23.4>23.6C"  = variable, orden, lectura actual > pronóstico +5 min
+ *   Área       : lecturas (línea continua; cada columna = promedio de GRAF_AGRUPAR
+ *                mediciones), predicción a 1 paso que se hizo para cada lectura
+ *                (puntos, también promediada), pronóstico futuro (línea con una cruz en
+ *                cada paso) y, si GRAF_Z > 0, banda de predicción (rayitas horizontales
+ *                arriba y abajo de cada paso)
+ *   Arriba     : una marca sobre cada punto predicho: triángulo invertido si el
+ *                pronóstico aún se distingue de mu (|X^ - mu| >= GRAF_TOL_MEDIA),
+ *                punto si ya llegó a la media
+ *   Bajo el eje: marcas de tiempo hacia atrás (cada 1, 2, 3, 6... h según GRAF_AGRUPAR)
+ *                y un triángulo donde empieza el pronóstico
+ *   Pie        : mínimo..máximo de lo que se ve (la escala agrega GRAF_MARGEN arriba
+ *                y abajo), separación de las marcas ("|=3h")
+ *                y horizonte del pronóstico
+ */
 void dibujarGrafica(const ModeloARp& m) {
-  const int Y0 = 10, Y1 = SCREEN_HEIGHT - 1;
+  const int Y0 = 10, Y1 = 52;                 // área de la gráfica
+  const int XA = GRAF_HIST - 1;               // x de "ahora" (última lectura)
   const int nh = m.histCount;
+  const int MUESTRAS_HORA = 60 / INTERVALO_MIN;
 
-  float fut[GRAF_FUT];
-  m.trayectoria(fut, GRAF_FUT);
+  // Pronóstico h = 1..GRAF_FUT_PASOS y su error estándar
+  // (trayectoria recursiva del AR: fut[h] = X^(t+h); índice 0 sin uso)
+  float fut[GRAF_FUT_PASOS + 1], se[GRAF_FUT_PASOS + 1];
+  m.trayectoria(fut + 1, GRAF_FUT_PASOS);
+  m.errorTrayectoria(se + 1, GRAF_FUT_PASOS);
+  fut[0] = se[0] = NAN;
+  const float mu = m.media();                           // NAN si no es estacionario
 
-  // Escala vertical automática
+  // Historia compactada: cada columna = promedio de GRAF_AGRUPAR mediciones.
+  // La columna XA tiene las más recientes; hacia la izquierda, las más antiguas.
+  float colReal[GRAF_HIST], colPred[GRAF_HIST];
+  int nCol = 0;
+  for (int k = 0; k < GRAF_HIST; k++) {
+    const int fin = nh - 1 - k * GRAF_AGRUPAR;          // medición más reciente de la columna
+    if (fin < 0) break;
+    double sr = 0, sp = 0;
+    int cr = 0, cp = 0;
+    for (int j = 0; j < GRAF_AGRUPAR && fin - j >= 0; j++) {
+      const float r = m.histRealAt(fin - j), p = m.histPredAt(fin - j);
+      if (!isnan(r)) { sr += r; cr++; }
+      if (!isnan(p)) { sp += p; cp++; }
+    }
+    colReal[XA - k] = cr ? (float)(sr / cr) : NAN;
+    colPred[XA - k] = cp ? (float)(sp / cp) : NAN;
+    nCol++;
+  }
+  const int x0 = GRAF_HIST - nCol;                      // primera columna con datos
+
+  // Escala vertical: lecturas, predicciones a 1 paso y pronóstico.
+  // La banda NO entra en la escala (se recorta) para no aplastar las lecturas.
   float mn = INFINITY, mx = -INFINITY;
   auto incluir = [&](float y) { if (!isnan(y)) { if (y < mn) mn = y; if (y > mx) mx = y; } };
-  for (int i = 0; i < nh; i++) { incluir(m.histRealAt(i)); incluir(m.histPredAt(i)); }
-  for (int h = 0; h < GRAF_FUT; h++) incluir(fut[h]);
+  for (int x = x0; x <= XA; x++) { incluir(colReal[x]); incluir(colPred[x]); }
+  for (int h = 1; h <= GRAF_FUT_PASOS; h++) incluir(fut[h]);
 
   display.setTextSize(1);
   display.setCursor(0, 0);
   if (isinf(mn)) { display.printf("AR %s sin datos", m.letra); return; }
-  display.printf("AR%d %s %.1f-%.1f%s", m.p, m.letra, mn, mx, m.unidad);
-  if (mx - mn < 0.5f) { float c = 0.5f * (mx + mn); mn = c - 0.25f; mx = c + 0.25f; }
 
-  auto mapY = [&](float y) -> int { return Y1 - (int)lroundf((y - mn) / (mx - mn) * (Y1 - Y0)); };
+  // Escala fija (si está definida para esta variable)
+  const bool escalaFija = !isnan(m.escMin) && !isnan(m.escMax) && m.escMax > m.escMin;
+  if (escalaFija) { mn = m.escMin; mx = m.escMax; }
 
-  // Línea vertical punteada = "ahora"
-  for (int y = Y0; y <= Y1; y += 3) display.drawPixel(GRAF_HIST - 1, y, SSD1306_WHITE);
+  // Encabezado: lectura actual > pronóstico a +INTERVALO_MIN
+  const float real = (nh > 0) ? m.histRealAt(nh - 1) : NAN;
+  char sr[12], sp[12];
+  fmt(sr, sizeof(sr), real, 1);
+  fmt(sp, sizeof(sp), fut[1], 1);
+  if (m.ok) display.printf("%s AR(%d) %s>%s%s", m.letra, m.p, sr, sp, m.unidad);
+  else      display.printf("%s %s%s (sin modelo)", m.letra, sr, m.unidad);
 
-  // Historia: real (línea) y predicción a 1 paso (puntos)
-  int x0 = GRAF_HIST - nh;
-  for (int i = 0; i < nh; i++) {
-    if (i > 0)
-      display.drawLine(x0 + i - 1, mapY(m.histRealAt(i - 1)), x0 + i, mapY(m.histRealAt(i)), SSD1306_WHITE);
-    float p = m.histPredAt(i);
-    if (!isnan(p) && (i % 2 == 0)) display.drawPixel(x0 + i, mapY(p), SSD1306_WHITE);
+  // Separación de las marcas de tiempo: la primera de 1, 2, 3, 6, 12, 24 h
+  // que deje al menos 10 px entre marcas.
+  const float pxHora = (float)MUESTRAS_HORA / GRAF_AGRUPAR;
+  const int opcionesHoras[] = {1, 2, 3, 6, 12, 24};
+  int horasMarca = 24;
+  for (int o : opcionesHoras) if (o * pxHora >= 10.0f) { horasMarca = o; break; }
+
+  // Pie: rango de la escala (izquierda), separación de marcas y horizonte (derecha)
+  char hz[8], hm[8];
+  snprintf(hz, sizeof(hz), "+%dm", GRAF_FUT_PASOS * INTERVALO_MIN);
+  display.setCursor(0, 57);
+  display.printf("%.1f..%.1f%s", mn, mx, m.unidad);
+  display.setCursor(SCREEN_WIDTH - 6 * (int)strlen(hz), 57);
+  display.print(hz);
+  snprintf(hm, sizeof(hm), "|=%dh", horasMarca);
+  display.setCursor(SCREEN_WIDTH - 6 * ((int)strlen(hz) + 1 + (int)strlen(hm)), 57);
+  display.print(hm);
+
+  // Escala automática: rango mínimo y margen arriba/abajo de los datos
+  if (!escalaFija) {
+    if (mx - mn < GRAF_RANGO_MIN) {
+      const float c = 0.5f * (mx + mn);
+      mn = c - 0.5f * GRAF_RANGO_MIN;
+      mx = c + 0.5f * GRAF_RANGO_MIN;
+    }
+    const float margen = GRAF_MARGEN * (mx - mn);
+    mn -= margen;
+    mx += margen;
   }
 
-  // Pronóstico futuro (línea discontinua)
-  float prev = (nh > 0) ? m.histRealAt(nh - 1) : NAN;
-  for (int h = 1; h <= GRAF_FUT; h++) {
-    float f = fut[h - 1];
-    if (!isnan(prev) && !isnan(f) && ((h / 2) % 2 == 0))
-      display.drawLine(GRAF_HIST - 2 + h, mapY(prev), GRAF_HIST - 1 + h, mapY(f), SSD1306_WHITE);
-    prev = f;
+  // mapYLibre: sin límite (para la banda, que se recorta); mapY: dentro del área
+  auto mapYLibre = [&](float y) -> int {
+    float p = Y1 - (y - mn) / (mx - mn) * (Y1 - Y0);
+    if (p < -100) p = -100;
+    if (p > 200)  p = 200;
+    return (int)lroundf(p);
+  };
+  auto mapY = [&](float y) -> int {
+    int p = mapYLibre(y);
+    return (p < Y0) ? Y0 : (p > Y1 ? Y1 : p);
+  };
+
+  // Regla de tiempo bajo el eje: una marca cada horasMarca h hacia atrás
+  for (int k = 1; ; k++) {
+    const int x = XA - (int)lroundf(k * horasMarca * pxHora);
+    if (x < 0) break;
+    display.drawFastVLine(x, Y1 + 1, 2, SSD1306_WHITE);
+  }
+
+  // Marcador "ahora" = inicio del pronóstico (triángulo bajo el eje)
+  display.fillTriangle(XA, Y1 + 1, XA - 2, Y1 + 3, XA + 2, Y1 + 3, SSD1306_WHITE);
+
+  // Historia: lecturas (línea) y predicción a 1 paso (puntos, una columna de cada dos)
+  for (int x = x0; x <= XA; x++) {
+    if (x > x0 && !isnan(colReal[x - 1]) && !isnan(colReal[x]))
+      display.drawLine(x - 1, mapY(colReal[x - 1]), x, mapY(colReal[x]), SSD1306_WHITE);
+    if (!isnan(colPred[x]) && ((XA - x) % 2 == 0)) display.drawPixel(x, mapY(colPred[x]), SSD1306_WHITE);
+  }
+
+  if (!m.ok || isnan(real)) return;
+
+  // Banda de predicción: una rayita horizontal (3 px) arriba y abajo de cada
+  // paso, sin líneas diagonales. Si cae fuera del área no se dibuja.
+  if (GRAF_Z > 0) {
+    for (int h = 1; h <= GRAF_FUT_PASOS; h++) {
+      if (isnan(fut[h]) || isnan(se[h])) break;
+      const int x = XA + h * GRAF_PX_PASO;
+      const int ySup = mapYLibre(fut[h] + GRAF_Z * se[h]);
+      const int yInf = mapYLibre(fut[h] - GRAF_Z * se[h]);
+      if (ySup >= Y0 && ySup <= Y1) display.drawFastHLine(x - 1, ySup, 3, SSD1306_WHITE);
+      if (yInf >= Y0 && yInf <= Y1) display.drawFastHLine(x - 1, yInf, 3, SSD1306_WHITE);
+    }
+  }
+
+  // Pronóstico: línea continua desde la última lectura + cruz en cada paso.
+  // (En la zona futura no hay lecturas, así que no se confunde con ellas.)
+  int xp = XA, yp = mapY(real);
+  for (int h = 1; h <= GRAF_FUT_PASOS; h++) {
+    if (isnan(fut[h])) break;
+    const int x = XA + h * GRAF_PX_PASO, y = mapY(fut[h]);
+    display.drawLine(xp, yp, x, y, SSD1306_WHITE);
+    display.drawFastHLine(x - 1, y, 3, SSD1306_WHITE);
+    display.drawFastVLine(x, y - 1, 3, SSD1306_WHITE);
+    // Marca arriba del área sobre cada punto predicho:
+    //   triángulo invertido = el pronóstico aún se distingue de la media mu
+    //   punto               = ya llegó a mu (diferencia < GRAF_TOL_MEDIA)
+    const bool distintoDeMu = isnan(mu) || fabsf(fut[h] - mu) >= GRAF_TOL_MEDIA;
+    if (distintoDeMu) display.fillTriangle(x - 1, Y0 - 2, x + 1, Y0 - 2, x, Y0 - 1, SSD1306_WHITE);
+    else              display.drawPixel(x, Y0 - 2, SSD1306_WHITE);
+    xp = x; yp = y;
   }
 }
 
@@ -895,7 +1185,7 @@ void leerBoton() {
     ultimoBotonMs = ahora;
   }
 
-  // Sin actividad: regresar a la pantalla principal de captura
+  // Sin actividad: regresar a la pantalla principal
   if (pantalla != 0 && (ahora - ultimoBotonMs) >= TIMEOUT_PANTALLA_MS) {
     pantalla = 0;
     redibujar = true;
@@ -903,13 +1193,16 @@ void leerBoton() {
 }
 
 // ============================================================
-// SALIDA SERIAL Y SD
+// SALIDA SERIAL, SD Y ESP-NOW
 // ============================================================
 void imprimirBloque(const ModeloARp& m) {
   Serial.printf("--- %s (real = %.2f %s) ---\n", m.nombre, m.serie.ultimo(), m.unidad);
   if (!m.ok) { Serial.printf("Modelo no estimado (hist %d/%d)\n", m.serie.count, N_MIN_AJUSTE); return; }
+  Serial.printf("Modelo AR(%d) ajustado con N=%d  (reajuste en %d min)\n",
+                m.p, m.nAjuste, minutosReajuste());
 
   // Selección del orden
+  Serial.println("Estimador: MCO por QR (Eigen); seleccion con una QR de Householder");
   Serial.printf("Seleccion (n=%d): p_AIC=%d  p_BIC=%d  p_PACF=%d  -> AR(%d) [%s]\n",
                 m.nSel, m.pAic, m.pBic, m.pPacf, m.p, nombreCriterio());
   Serial.println("  p        AIC          BIC        RMSE     PACF");
@@ -939,6 +1232,7 @@ void imprimirBloque(const ModeloARp& m) {
   }
   Serial.println();
   Serial.printf("mu = c/(1-sum phi) = %.6f   sigma2 = %.8f\n", m.media(), m.sigma2);
+  Serial.printf("AIC gaussiano (formula del MA, k=p+2, n=%d) = %.3f\n", m.nFilas, m.aicGauss());
 
   // Errores
   Serial.printf("Ajuste   RMSE=%.6f MAE=%.6f R2=%.6f  (persistencia RMSE=%.6f, mejora %.2f%%)\n",
@@ -946,7 +1240,11 @@ void imprimirBloque(const ModeloARp& m) {
   Serial.printf("1 paso   pred usada=%.4f (AR%d)  RMSE=%.6f MAE=%.6f MAPE=%.4f%% R2=%.6f n=%lu\n",
                 m.predEval, m.pEval, m.unPaso.rmse(), m.unPaso.mae(), m.unPaso.mape(), m.unPaso.r2(),
                 (unsigned long)m.unPaso.n);
-  Serial.printf("Pronostico t+1   = %.4f %s  (+%d min)\n", m.predSig, m.unidad, INTERVALO_MIN);
+  float fut[GRAF_FUT_PASOS];
+  m.trayectoria(fut, GRAF_FUT_PASOS);
+  Serial.printf("Pronostico h=1..%d (cada %d min):", GRAF_FUT_PASOS, INTERVALO_MIN);
+  for (int h = 0; h < GRAF_FUT_PASOS; h++) Serial.printf(" %.3f", fut[h]);
+  Serial.println();
 }
 
 void imprimirMetricas(const RtcDateTime& t) {
@@ -985,7 +1283,7 @@ void guardarSD(const RtcDateTime& now, float refT, float refH, float t, float h)
     Serial.println("-> Error abriendo datos_clima.csv");
   }
 
-  // Parámetros del modelo en cada muestra
+  // Pronósticos y parámetros del modelo en cada muestra
   f = SD.open("/modelo_ar_p.csv", FILE_APPEND);
   if (f) {
     if (f.size() == 0) {
@@ -1006,12 +1304,167 @@ void guardarSD(const RtcDateTime& now, float refT, float refH, float t, float h)
   }
 }
 
+void enviarTelemetria(float t, float h) {
+  if (!USAR_ESPNOW || !espnowOK) return;
+  datosTelemetria.contador++;
+  datosTelemetria.uptime_ms   = millis();
+  datosTelemetria.temperatura = t;
+  datosTelemetria.humedad     = h;
+  datosTelemetria.heap_libre  = ESP.getFreeHeap();
+  datosTelemetria.estado      = !sdOK ? 2 : ((arT.ok && arH.ok) ? 0 : 1);
+  // ESP_OK solo indica que el paquete entró a la cola de envío, no que llegó.
+  esp_err_t r = esp_now_send(macReceptor, (uint8_t*)&datosTelemetria, sizeof(datosTelemetria));
+  Serial.println(r == ESP_OK ? "-> ESP-NOW: paquete en cola de envio"
+                             : "-> ESP-NOW: error en el envio");
+}
+
+// ============================================================
+// CAPTURA DE PANTALLA (BMP en la SD y PBM por Serial)
+// ============================================================
+// Búfer de Adafruit_SSD1306: 1 bit por píxel, en "páginas" de 8 renglones:
+//   byte = buffer[x + (y / 8) * SCREEN_WIDTH],  bit = y % 8   (1 = encendido)
+bool pixelPantalla(const uint8_t* buf, int x, int y) {
+  return buf[x + (y / 8) * SCREEN_WIDTH] & (1 << (y & 7));
+}
+
+// Tamaño exacto del .bmp: 62 bytes de cabecera + filas alineadas a 4 bytes
+#define TAM_CAPTURA_BMP  (62u + (((SCREEN_WIDTH * ESCALA_CAPTURA + 31) / 32) * 4u) * (SCREEN_HEIGHT * ESCALA_CAPTURA))
+
+// BMP de 1 bit por píxel con paleta de 2 colores (COLOR_CAPTURA_FONDO / _PIXEL),
+// escalado x ESCALA_CAPTURA
+bool guardarCapturaBMP(const uint8_t* buf, const char* ruta) {
+  const int S = ESCALA_CAPTURA;
+  const int W = SCREEN_WIDTH * S, H = SCREEN_HEIGHT * S;
+  uint8_t fila[((SCREEN_WIDTH * ESCALA_CAPTURA + 31) / 32) * 4];   // filas alineadas a 4 bytes
+  const uint32_t tamDatos = (uint32_t)sizeof(fila) * H;
+  const uint32_t inicio   = 14 + 40 + 8;                            // cabeceras + paleta
+
+  uint8_t cab[62] = {0};
+  auto le16 = [&](int i, uint16_t v) { cab[i] = v & 0xFF; cab[i + 1] = v >> 8; };
+  auto le32 = [&](int i, uint32_t v) { for (int k = 0; k < 4; k++) cab[i + k] = (v >> (8 * k)) & 0xFF; };
+  cab[0] = 'B'; cab[1] = 'M';
+  le32(2, inicio + tamDatos);        // tamaño del archivo
+  le32(10, inicio);                  // dónde empiezan los píxeles
+  le32(14, 40);                      // cabecera DIB (BITMAPINFOHEADER)
+  le32(18, W);
+  le32(22, H);                       // alto positivo: filas de abajo hacia arriba
+  le16(26, 1);                       // planos
+  le16(28, 1);                       // bits por píxel
+  le32(34, tamDatos);
+  le32(38, 2835); le32(42, 2835);    // 72 ppp
+  le32(46, 2);                       // colores en la paleta
+  // Paleta (B, G, R, 0): índice 0 = fondo (apagado), índice 1 = píxel (encendido)
+  auto color = [&](int i, uint32_t rgb) {
+    cab[i] = rgb & 0xFF; cab[i + 1] = (rgb >> 8) & 0xFF; cab[i + 2] = (rgb >> 16) & 0xFF;
+  };
+  color(54, COLOR_CAPTURA_FONDO);
+  color(58, COLOR_CAPTURA_PIXEL);
+
+  File f = SD.open(ruta, FILE_WRITE);
+  if (!f) { Serial.println("-> Captura: no se pudo crear el archivo"); return false; }
+  size_t escritos = f.write(cab, sizeof(cab));
+  for (int r = H - 1; r >= 0; r--) {                     // el BMP empieza por la fila de abajo
+    memset(fila, 0, sizeof(fila));
+    const int y = r / S;
+    for (int xo = 0; xo < W; xo++)
+      if (pixelPantalla(buf, xo / S, y)) fila[xo >> 3] |= 0x80 >> (xo & 7);
+    escritos += f.write(fila, sizeof(fila));
+  }
+  f.flush();
+  f.close();
+
+  if (escritos != TAM_CAPTURA_BMP) {
+    Serial.printf("-> Captura: solo se escribieron %u de %u bytes\n",
+                  (unsigned)escritos, (unsigned)TAM_CAPTURA_BMP);
+    return false;
+  }
+  return true;
+}
+
+// Verificación: se vuelve a abrir el archivo y se revisa el tamaño exacto y la
+// firma "BM" del BMP. (No se desmonta la SD: la usan también otros métodos.)
+bool verificarCaptura(const char* ruta) {
+  File v = SD.open(ruta, FILE_READ);
+  if (!v) { Serial.println("-> Captura: el archivo no aparece en la tarjeta"); return false; }
+  const size_t tam = v.size();
+  uint8_t firma[2] = {0, 0};
+  v.read(firma, 2);
+  v.close();
+  const bool ok = (tam == TAM_CAPTURA_BMP) && firma[0] == 'B' && firma[1] == 'M';
+  Serial.printf("-> Captura: archivo de %u de %u bytes, firma %c%c -> %s\n",
+                (unsigned)tam, (unsigned)TAM_CAPTURA_BMP,
+                firma[0] ? firma[0] : '?', firma[1] ? firma[1] : '?', ok ? "OK" : "MAL");
+  return ok;
+}
+
+// PBM de texto por Serial: copiar desde "P1" hasta antes de "FIN" y guardarlo
+// como captura.pbm (lo abren GIMP, IrfanView, Python/PIL...). En PBM 1 = negro.
+// El formato PBM solo admite blanco y negro: los colores aplican solo al .bmp.
+void enviarCapturaSerial(const uint8_t* buf, const char* nombre) {
+  Serial.println("-----INICIO CAPTURA-----");
+  Serial.printf("P1\n# %s\n%d %d\n", nombre, SCREEN_WIDTH, SCREEN_HEIGHT);
+  char linea[SCREEN_WIDTH / 2 + 1];
+  for (int y = 0; y < SCREEN_HEIGHT; y++) {
+    for (int mitad = 0; mitad < 2; mitad++) {            // 64 caracteres por línea
+      for (int i = 0; i < SCREEN_WIDTH / 2; i++)
+        linea[i] = pixelPantalla(buf, mitad * (SCREEN_WIDTH / 2) + i, y) ? '0' : '1';
+      linea[SCREEN_WIDTH / 2] = '\0';
+      Serial.println(linea);
+    }
+  }
+  Serial.println("-----FIN CAPTURA-----");
+}
+
+void capturarPantalla(const RtcDateTime& now) {
+  if (!ENABLE_SCREEN) return;
+  const uint8_t* buf = display.getBuffer();
+
+  char ruta[40];
+  if (now.IsValid())
+    snprintf(ruta, sizeof(ruta), "/cap_%04d%02d%02d_%02d%02d%02d.bmp",
+             now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute(), now.Second());
+  else
+    snprintf(ruta, sizeof(ruta), "/cap_%lu.bmp", (unsigned long)millis());
+
+  // Escritura del BMP y verificación; si falla se borra el archivo y se
+  // repite una vez. La SD sigue montada como la dejó setup().
+  bool okSD = false;
+  for (int intento = 1; intento <= 2 && sdOK && !okSD; intento++) {
+    if (intento > 1) { Serial.println("-> Captura: reintento"); SD.remove(ruta); }
+    okSD = guardarCapturaBMP(buf, ruta) && verificarCaptura(ruta);
+  }
+  Serial.printf("-> Captura %s: %s\n", ruta, okSD ? "guardada en la SD" : "NO se guardo en la SD");
+  if (CAPTURA_SERIAL) enviarCapturaSerial(buf, ruta);
+
+  // Confirmación: invertir la pantalla un instante (no modifica la imagen).
+  // 1 parpadeo = guardada en la SD; 3 parpadeos = falló la SD.
+  for (int i = 0; i < (okSD ? 1 : 3); i++) {
+    display.invertDisplay(true);  delay(120);
+    display.invertDisplay(false); delay(120);
+  }
+}
+
+// Pulsador de captura (antirrebote); pide la captura al presionarlo
+bool pedirCaptura = false;
+void leerBotonCaptura() {
+  static bool estable = HIGH, crudoAnt = HIGH;
+  static unsigned long cambioMs = 0;
+  const bool crudo = digitalRead(PIN_CAPTURA);
+  const unsigned long ahora = millis();
+  if (crudo != crudoAnt) { crudoAnt = crudo; cambioMs = ahora; }
+  if ((ahora - cambioMs) > DEBOUNCE_MS && crudo != estable) {
+    estable = crudo;
+    if (estable == LOW) pedirCaptura = true;
+  }
+}
+
 // ============================================================
 // SETUP
 // ============================================================
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOTON, INPUT_PULLUP);
+  pinMode(PIN_CAPTURA, INPUT_PULLUP);
 
   datosTelemetria.contador = 0;
 
@@ -1039,7 +1492,7 @@ void setup() {
     File file = SD.open("/datos_clima.csv", FILE_APPEND);
     if (file) {
       if (file.size() == 0) {
-        file.println("Fecha,Hora,temp_original,humedad_original,temp_correjida,humedad_correjida,temp_pronosticada,humedad_pronosticada");
+        file.println("Fecha,Hora,temp_original,humedad_original,temp_corregida,humedad_corregida,temp_pronosticada,humedad_pronosticada");
       }
       file.close();
     }
@@ -1054,7 +1507,7 @@ void setup() {
   if (!sht31.begin(0x44)) Serial.println(F("Error: No se encontro el SHT3X."));
 
   // -- WIFI / NTP (solo si el RTC no tiene una hora válida) --
-  WiFi.mode(WIFI_STA);
+  WiFi.mode(WIFI_STA);                  // STA también es necesario para ESP-NOW
   RtcDateTime now = Rtc.GetDateTime();
   RtcDateTime fechaReferencia(2026, 10, 01, 10, 0, 0);
 
@@ -1076,21 +1529,26 @@ void setup() {
     }
   }
 
-  // -- PRECARGA DE LOS ÚLTIMOS N VALORES DESDE LA SD --
+  // -- PRECARGA DE LOS ÚLTIMOS N VALORES DESDE LA SD Y PRIMER AJUSTE --
   if (PRECARGAR_SD && sdOK) {
     if (ENABLE_SCREEN) { display.println("Precargando SD..."); display.display(); }
     precargarDesdeSD();
+    if (necesitaAjuste()) ajustarModelos();
   }
 
   // -- INICIALIZAR ESP-NOW --
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("Error inicializando ESP-NOW");
-    return;
+  if (USAR_ESPNOW) {
+    if (esp_now_init() != ESP_OK) {
+      Serial.println("Error inicializando ESP-NOW");
+    } else {
+      memset(&peerInfo, 0, sizeof(peerInfo));
+      memcpy(peerInfo.peer_addr, macReceptor, 6);
+      peerInfo.channel = 0;             // 0 = canal actual
+      peerInfo.encrypt = false;
+      espnowOK = (esp_now_add_peer(&peerInfo) == ESP_OK);
+      if (!espnowOK) Serial.println("ESP-NOW: no se pudo agregar el receptor");
+    }
   }
-  memcpy(peerInfo.peer_addr, macReceptor, 6);
-  peerInfo.channel = 0;
-  peerInfo.encrypt = false;
-  if (esp_now_add_peer(&peerInfo) != ESP_OK) Serial.println("Failed to add peer");
 }
 
 // ============================================================
@@ -1102,6 +1560,7 @@ void loop() {
   static float ref_temperatura = NAN, ref_humedad = NAN, temperatura = NAN, humedad = NAN;
 
   leerBoton();   // se sondea en cada vuelta (~10 ms) para no perder pulsaciones
+  leerBotonCaptura();
 
   if (millis() - ultimaLecturaMs >= 500) {
     ultimaLecturaMs = millis();
@@ -1128,35 +1587,30 @@ void loop() {
     }
 
     // ==========================================
-    // UNA MUESTRA CADA INTERVALO_MIN MINUTOS: AR(p), ESP-NOW y SD
+    // UNA MUESTRA CADA INTERVALO_MIN MINUTOS: AR(p), SD y ESP-NOW
     // ==========================================
     if (now.IsValid() && !isnan(temperatura) && !isnan(humedad)) {
       uint32_t muestraAbs = now.TotalSeconds() / (60UL * INTERVALO_MIN);
-      // 0. Evalúa la predicción hecha para esta muestra, agrega la lectura,
-      //    re-selecciona p, re-estima c y phi_i y calcula el pronóstico
-      //    siguiente. Devuelve false si el intervalo ya estaba registrado
-      //    (p. ej. por la precarga).
+      // 0. Evalúa la predicción hecha para esta muestra, agrega la lectura y
+      //    calcula el pronóstico siguiente. Devuelve false si el intervalo ya
+      //    estaba registrado (p. ej. por la precarga).
       if (registrarMuestra(muestraAbs, temperatura, humedad)) {
-        imprimirMetricas(now);
 
-        // 1. ESP-NOW
-        datosTelemetria.contador++;
-        datosTelemetria.uptime_ms = millis();
-        datosTelemetria.temperatura = temperatura;
-        datosTelemetria.humedad = humedad;
-        datosTelemetria.heap_libre = ESP.getFreeHeap();
-        datosTelemetria.estado = 0;
-        esp_err_t result = esp_now_send(macReceptor, (uint8_t*)&datosTelemetria, sizeof(datosTelemetria));
-        Serial.println(result == ESP_OK ? "-> ESP-NOW: Datos enviados con exito"
-                                        : "-> ESP-NOW: Error en el envío");
-
-        // 2. TX Serial
+        // 1. TX Serial
         Serial.printf(">>> TX: %02d/%02d/%04d,%02d:%02d:%02d,%.1f,%.0f\n",
                       now.Day(), now.Month(), now.Year(),
                       now.Hour(), now.Minute(), now.Second(), temperatura, humedad);
 
-        // 3. MicroSD
-        guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
+        // 2. SD (no espera a la re-estimación)
+        if (GUARDAR_SD) guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
+
+        // 3. Re-estimación periódica del modelo
+        if (necesitaAjuste()) ajustarModelos();
+
+        // 4. ESP-NOW (después del ajuste, para que "estado" esté al día)
+        enviarTelemetria(temperatura, humedad);
+
+        imprimirMetricas(now);
       }
     }
   }
@@ -1166,5 +1620,16 @@ void loop() {
     dibujarPantalla(now, temperatura, humedad);
   }
 
+  // Captura de pantalla: se toma del búfer ya dibujado (la imagen exacta de la OLED)
+  if (pedirCaptura) {
+    pedirCaptura = false;
+    capturarPantalla(now);
+  }
+
   delay(10);
 }
+
+// Pila de la tarea loopTask (setup + loop): 16 KB en lugar de los 8 KB por
+// defecto (Eigen, printf con flotantes y gráficas). Es un macro que DEFINE una
+// función: debe quedarse al final del archivo (ver nota junto a los #include).
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
