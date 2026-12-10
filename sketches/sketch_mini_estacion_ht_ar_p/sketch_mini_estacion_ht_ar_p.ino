@@ -185,7 +185,7 @@ bool espnowOK = false;
 #define REAJUSTE_MUESTRAS  12
 #define MAX_HUECO_MUESTRAS 3                           // 15 min
 #define PRECARGAR_SD       true
-#define GUARDAR_SD         true
+#define GUARDAR_SD         false
 // REINICIAR_EN_HUECO: true  -> un hueco largo (o reloj hacia atrás) borra la serie.
 //                     false -> se conserva la serie precargada de la SD y la
 //                              muestra nueva se agrega a continuación.
@@ -1602,7 +1602,9 @@ void loop() {
                       now.Hour(), now.Minute(), now.Second(), temperatura, humedad);
 
         // 2. SD (no espera a la re-estimación)
-        if (GUARDAR_SD) guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
+        if (GUARDAR_SD) {
+          guardarSD(now, ref_temperatura, ref_humedad, temperatura, humedad);
+        }
 
         // 3. Re-estimación periódica del modelo
         if (necesitaAjuste()) ajustarModelos();
